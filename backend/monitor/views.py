@@ -1,0 +1,678 @@
+
+from rest_framework import serializers
+from rest_framework import status
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.views import APIView
+from datetime import date, timedelta
+from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
+from django.core.signing import TimestampSigner
+from django.core.validators import validate_email
+from django.db.models import Count
+from .openrouter import ModelComparisonError, compare_models_catalog
+from .services import process_excel_file
+from rest_framework.response import Response
+from rest_framework import status as http_status
+
+
+from .models import DeploymentInventory, ApiParameterChange, NotificationLog
+from .services import (
+    build_manual_notification_digest,
+    build_project_digest_items,
+    build_deprecation_matcher,
+    get_dynamic_parameter_guide,
+    get_project_rep,
+    ingest_inventory_excel,
+    lint_request_parameters,
+    match_deployments_for_api_change,
+    refresh_api_parameter_changes,
+    send_email_notification,
+)
+
+class ModelIdentitySerializer(serializers.Serializer):
+    provider = serializers.CharField(
+        max_length=100,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    model_id = serializers.CharField(max_length=200)
+
+
+class ModelComparisonRequestSerializer(serializers.Serializer):
+    original = ModelIdentitySerializer()
+    replacement = ModelIdentitySerializer()
+    confirmed_matches = serializers.DictField(
+        child=serializers.CharField(max_length=300),
+        required=False,
+    )
+
+    def validate_confirmed_matches(self, value):
+        unknown_roles = set(value) - {"original", "replacement"}
+        if unknown_roles:
+            raise serializers.ValidationError(
+                "Only original and replacement confirmation IDs are accepted."
+            )
+        return value
+
+
+@api_view(["GET"])
+def health_check(request):
+    return Response({
+        "status": "running",
+        "application": "Azure Lifecycle Monitor",
+        "message": "Backend is working successfully!"
+    })
+
+
+class AzureModelUploadView(APIView):
+
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+
+        excel_file = request.FILES.get("file")
+
+        if not excel_file:
+            return Response(
+                {"error": "Please upload an Excel file."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if not excel_file.name.lower().endswith(".xlsx"):
+            return Response(
+                {"error": "Only .xlsx files are supported."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        if excel_file.size > 10 * 1024 * 1024:
+            return Response(
+                {"error": "Maximum file size is 10 MB."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+
+            results = process_excel_file(excel_file)
+
+            return Response(results, status=status.HTTP_200_OK)
+
+        except ValueError as error:
+
+            return Response(
+                {"error": str(error)},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        except Exception:
+
+            return Response(
+                {"error": "Unable to process the Excel file or retrieve the deprecation feed."},
+                status=status.HTTP_502_BAD_GATEWAY
+            )
+
+
+class ModelComparisonView(APIView):
+
+    def post(self, request):
+        serializer = ModelComparisonRequestSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": serializer.errors},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            comparison = compare_models_catalog(
+                serializer.validated_data["original"],
+                serializer.validated_data["replacement"],
+                serializer.validated_data.get("confirmed_matches"),
+            )
+        except ModelComparisonError as error:
+            response_data = {
+                "error": str(error),
+                "code": error.error_code,
+            }
+            if hasattr(error, "role"):
+                response_data["model_role"] = error.role
+            return Response(response_data, status=error.status_code)
+
+        return Response(comparison, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+def dashboard_summary(request):
+    today = date.today()
+    in_90_days = today + timedelta(days=90)
+    in_30_days = today + timedelta(days=30)
+
+    deployments = DeploymentInventory.objects.all()
+    retiring_90 = deployments.filter(retirement_date__isnull=False, retirement_date__lte=in_90_days, retirement_date__gte=today)
+    retiring_30 = deployments.filter(retirement_date__isnull=False, retirement_date__lte=in_30_days, retirement_date__gte=today)
+    deprecated_in_use = deployments.filter(lifecycle_status__in=["Deprecated", "Retiring"])
+    breaking_changes = ApiParameterChange.objects.filter(severity="Breaking")
+
+    upcoming = [
+        {
+            "model": d.model_name,
+            "version": d.model_version,
+            "project": d.project_name,
+            "retires_in_days": (d.retirement_date - today).days,
+            "successor": d.successor_model,
+        }
+        for d in deployments.filter(retirement_date__isnull=False).order_by("retirement_date")
+    ]
+
+    deployments_list = list(deployments)
+    api_changes = []
+    for c in ApiParameterChange.objects.all()[:4]:
+        matching, matched_models = match_deployments_for_api_change(c, deployments_list)
+        api_changes.append({
+            "id": c.id,
+            "severity": c.severity,
+            "parameter": c.parameter_name,
+            "summary": c.summary,
+            "affected_models": matched_models,
+            "affected_projects": sorted({d.project_name for d in matching}),
+            "affected_deployments": len(matching),
+        })
+
+    return Response({
+        "kpis": {
+            "retiring_within_90_days": retiring_90.count(),
+            "retiring_this_month": retiring_30.count(),
+            "deprecated_in_use": deprecated_in_use.count(),
+            "breaking_api_changes": breaking_changes.count(),
+            "emails_queued": deprecated_in_use.exclude(rep_email="").count(),
+        },
+        "upcoming_retirements": upcoming,
+        "api_parameter_changes": api_changes,
+        "last_sync": "today",
+    })
+
+
+@api_view(["POST"])
+def inventory_upload(request):
+    file_obj = request.FILES.get("file")
+    if not file_obj:
+        return Response({"error": "No .xlsx file provided."}, status=http_status.HTTP_400_BAD_REQUEST)
+    if not file_obj.name.lower().endswith(".xlsx"):
+        return Response({"error": "Only .xlsx files are supported."}, status=http_status.HTTP_400_BAD_REQUEST)
+
+    try:
+        result = ingest_inventory_excel(file_obj, match_deprecations_fn=build_deprecation_matcher())
+    except ValueError as exc:
+        return Response({"error": str(exc)}, status=http_status.HTTP_400_BAD_REQUEST)
+    except Exception as exc:
+        return Response({"error": f"Unable to process Excel file: {exc}"}, status=http_status.HTTP_400_BAD_REQUEST)
+
+    saved = result["saved_count"]
+    skipped = result["skipped_count"]
+    return Response({
+        "saved_count": saved,
+        "skipped_count": skipped,
+        "message": f"Added {saved} new deployment(s); skipped {skipped} existing deployment(s).",
+    })
+
+
+@api_view(["GET"])
+def inventory_list(request):
+    items = []
+    for d in DeploymentInventory.objects.all().order_by("project_name", "deployment_id"):
+        items.append({
+            "id": d.id,
+            "deployment_id": d.deployment_id,
+            "model": d.model_name,
+            "version": d.model_version,
+            "project": d.project_name,
+            "provider": d.azure_service,
+            "azure_service": d.azure_service,
+            "region": d.region,
+            "api_version": d.api_version,
+            "rep_name": d.rep_name or "Not provided",
+            "rep_email": d.rep_email,
+        })
+    return Response({"count": len(items), "deployments": items})
+
+
+@api_view(["GET"])
+def lifecycle_list(request):
+    today = date.today()
+    status_filter = request.GET.get("status", "All")
+    qs = DeploymentInventory.objects.all()
+
+    group_fields = (
+        "model_name",
+        "model_version",
+        "azure_service",
+        "deprecated_date",
+        "retirement_date",
+        "successor_model",
+        "lifecycle_status",
+    )
+    grouped_by_project = (
+        qs.values(*group_fields, "project_name")
+        .annotate(deployments_count=Count("id"))
+        .order_by("retirement_date")
+    )
+    grouped_rows = {}
+    for group in grouped_by_project:
+        key = tuple(group[field] for field in group_fields)
+        grouped_row = grouped_rows.get(key)
+        if grouped_row is None:
+            grouped_row = {
+                field: group[field]
+                for field in group_fields
+            }
+            grouped_row["deployments_count"] = 0
+            grouped_row["projects"] = set()
+            grouped_rows[key] = grouped_row
+        grouped_row["deployments_count"] += group["deployments_count"]
+        if group["project_name"]:
+            grouped_row["projects"].add(group["project_name"])
+
+    rows = []
+    for g in grouped_rows.values():
+        ret = g["retirement_date"]
+        dep = g["deprecated_date"]
+        if ret:
+            computed_status = "Unsupported" if ret < today else "Retiring"
+        elif dep:
+            computed_status = "Unsupported" if dep < today else "Retiring"
+        else:
+            computed_status = "Active"
+        if status_filter != "All" and not computed_status.lower() == status_filter.lower():
+            continue
+        rows.append({
+            "model": g["model_name"],
+            "version": g["model_version"],
+            "provider": g["azure_service"] or "",
+            "deprecated": dep.isoformat() if dep else "—",
+            "retires": ret.isoformat() if ret else "—",
+            "retires_in_days": (ret - today).days if ret else None,
+            "deployments": g["deployments_count"],
+            "projects": sorted(g["projects"]),
+            "successor": g["successor_model"] or "—",
+            "status": computed_status,
+        })
+    return Response({"models": rows})
+
+
+@api_view(["POST"])
+def param_changes_refresh(request):
+    count = refresh_api_parameter_changes()
+    return Response({"detected_changes": count})
+
+
+@api_view(["GET"])
+def param_changes_list(request):
+    severity = request.GET.get("severity", "All")
+    qs = ApiParameterChange.objects.all()
+    if severity != "All":
+        qs = qs.filter(severity__iexact=severity)
+
+    deployments_list = list(DeploymentInventory.objects.all())
+    rows = []
+    for c in qs:
+        matching, matched_models = match_deployments_for_api_change(c, deployments_list)
+        rows.append({
+            "id": c.id,
+            "detected_at": c.detected_at.strftime("%Y-%m-%d"),
+            "parameter": c.parameter_name,
+            "change": c.summary,
+            "severity": c.severity,
+            "affected_models": matched_models,
+            "affected_projects": sorted({d.project_name for d in matching}),
+            "affected_deployments": len(matching),
+            "previous_version": c.previous_version,
+            "latest_version": c.latest_version,
+            "previous_snippet": c.previous_snippet,
+            "latest_snippet": c.latest_snippet,
+        })
+    return Response({"changes": rows})
+
+
+@api_view(["GET"])
+def guidance_parameters(request):
+    inventory_models = {
+        model_name.strip().casefold()
+        for model_name in DeploymentInventory.objects.values_list("model_name", flat=True)
+        if model_name and model_name.strip()
+    }
+    parameters = [
+        {
+            **parameter,
+            "compatible_models": [
+                model
+                for model in parameter["compatible_models"]
+                if model.strip().casefold() in inventory_models
+            ],
+        }
+        for parameter in get_dynamic_parameter_guide()
+    ]
+    return Response({"parameters": parameters})
+
+
+@api_view(["POST"])
+def param_lint(request):
+    payload = request.data.get("payload", request.data)
+    model = request.data.get("model", "")
+    try:
+        result = lint_request_parameters(payload, model_override=model)
+    except Exception as exc:
+        return Response({"error": str(exc)}, status=http_status.HTTP_400_BAD_REQUEST)
+    return Response(result)
+
+
+@api_view(["GET"])
+def deployment_parameters(request, pk):
+    dep = DeploymentInventory.objects.filter(pk=pk).first()
+    if not dep:
+        return Response({"error": "Deployment not found."}, status=http_status.HTTP_404_NOT_FOUND)
+    use_case = request.GET.get("use_case", "RAG Q&A")
+    removed = set(ApiParameterChange.objects.filter(change_type="removed").values_list("parameter_name", flat=True))
+    rows = []
+    for p in get_dynamic_parameter_guide():
+        rec = next((u["value"] for u in p["recommended_by_use_case"] if u["use_case"] == use_case), p["default"])
+        status_label = "Removed" if p["name"] in removed else ("Supported" if not p["compatible_models"] or dep.model_name in p["compatible_models"] else "Unsupported")
+        rows.append({
+            "parameter": p["name"],
+            "purpose": p["description"],
+            "recommended": rec,
+            "status": status_label,
+        })
+    return Response({
+        "deployment_id": dep.deployment_id,
+        "model": dep.model_name,
+        "version": dep.model_version,
+        "project": dep.project_name,
+        "use_case": use_case,
+        "parameters": rows,
+    })
+
+
+def _get_project_rep(deployments):
+    return get_project_rep(deployments)
+
+
+def _build_project_digest_items(
+    project_name,
+    days_window=60,
+    include_retiring=True,
+    include_deprecated=True,
+    include_param_changes=True,
+):
+    return build_project_digest_items(
+        project_name,
+        days_window=days_window,
+        include_retiring=include_retiring,
+        include_deprecated=include_deprecated,
+        include_param_changes=include_param_changes,
+    )
+
+
+@api_view(["POST"])
+def notifications_preview(request):
+    project_name = request.data.get("project")
+    if not project_name:
+        first = DeploymentInventory.objects.first()
+        project_name = first.project_name if first else "Project Alpha"
+
+    days_window = int(request.data.get("days_window", 60))
+    include_retiring = bool(request.data.get("include_retiring", True))
+    include_deprecated = bool(request.data.get("include_deprecated", True))
+    include_param_changes = bool(request.data.get("include_param_changes", True))
+
+    digest = build_manual_notification_digest(
+        project_name,
+        days_window=days_window,
+        include_retiring=include_retiring,
+        include_deprecated=include_deprecated,
+        include_param_changes=include_param_changes,
+    )
+
+    return Response({
+        "project": project_name,
+        "to_name": digest["rep_name"],
+        "to_email": digest["rep_email"],
+        "email_missing": not bool(digest["rep_email"]),
+        "subject": digest["subject"],
+        "body": digest["body"],
+        "html_body": digest["html_body"],
+        "items_count": digest["items_count"],
+    })
+
+
+@api_view(["POST"])
+def notifications_send(request):
+    project_name = request.data.get("project", "Unassigned")
+    to_email = request.data.get("to_email", "").strip()
+    to_name = request.data.get("to_name", "")
+    subject = request.data.get("subject", "Model Lifecycle Notification")
+    body = request.data.get("body", "")
+    html_body = request.data.get("html_body") or None
+
+    if not to_email:
+        return Response({"error": "Recipient email is missing."}, status=http_status.HTTP_400_BAD_REQUEST)
+
+    try:
+        mode, delivery_status = send_email_notification(to_email, subject, body, html_body=html_body)
+    except Exception as exc:
+        NotificationLog.objects.create(
+            project_name=project_name,
+            recipient_name=to_name,
+            recipient_email=to_email,
+            subject=subject,
+            body=body,
+            delivery_mode="Graph",
+            status="Failed",
+        )
+        return Response({"error": f"Send failed: {exc}"}, status=http_status.HTTP_502_BAD_GATEWAY)
+
+    log = NotificationLog.objects.create(
+        project_name=project_name,
+        recipient_name=to_name,
+        recipient_email=to_email,
+        subject=subject,
+        body=body,
+        delivery_mode=mode,
+        status=delivery_status,
+    )
+    return Response({
+        "id": log.id,
+        "status": log.status,
+        "delivery_mode": log.delivery_mode,
+        "sent_at": log.sent_at.isoformat(),
+    })
+
+
+@api_view(["POST"])
+def notifications_send_due(request):
+    days_window = int(request.data.get("days_window", 60))
+    include_retiring = bool(request.data.get("include_retiring", True))
+    include_deprecated = bool(request.data.get("include_deprecated", True))
+    include_param_changes = bool(request.data.get("include_param_changes", True))
+
+    projects = sorted(set(DeploymentInventory.objects.values_list("project_name", flat=True)))
+    results = []
+    sent_count = 0
+    skipped_count = 0
+    failed_count = 0
+
+    for proj in projects:
+        digest = build_manual_notification_digest(
+            proj,
+            days_window=days_window,
+            include_retiring=include_retiring,
+            include_deprecated=include_deprecated,
+            include_param_changes=include_param_changes,
+        )
+        if digest["items_count"] == 0:
+            skipped_count += 1
+            continue
+
+        rep_name = digest["rep_name"]
+        rep_email = digest["rep_email"]
+        if not rep_email:
+            skipped_count += 1
+            results.append({"project": proj, "status": "Skipped", "reason": "Recipient email missing"})
+            continue
+
+        subject = digest["subject"]
+        body = digest["body"]
+        html_body = digest["html_body"]
+
+        try:
+            mode, delivery_status = send_email_notification(rep_email, subject, body, html_body=html_body)
+        except Exception as exc:
+            failed_count += 1
+            NotificationLog.objects.create(
+                project_name=proj,
+                recipient_name=rep_name,
+                recipient_email=rep_email,
+                subject=subject,
+                body=body,
+                delivery_mode="Graph",
+                status="Failed",
+            )
+            results.append({"project": proj, "email": rep_email, "status": "Failed", "error": str(exc)})
+            continue
+
+        NotificationLog.objects.create(
+            project_name=proj,
+            recipient_name=rep_name,
+            recipient_email=rep_email,
+            subject=subject,
+            body=body,
+            delivery_mode=mode,
+            status=delivery_status,
+        )
+        sent_count += 1
+        results.append({"project": proj, "email": rep_email, "status": delivery_status, "delivery_mode": mode})
+
+    return Response({
+        "sent_count": sent_count,
+        "skipped_count": skipped_count,
+        "failed_count": failed_count,
+        "results": results,
+    })
+
+
+@api_view(["GET"])
+def notifications_log(request):
+    days_window = int(request.GET.get("days_window", 60))
+    projects = sorted(set(DeploymentInventory.objects.values_list("project_name", flat=True)))
+    sent_projects = set(NotificationLog.objects.filter(status="Sent").values_list("project_name", flat=True))
+    next_digest = []
+    for proj in projects:
+        digest = build_manual_notification_digest(proj, days_window=days_window)
+        if digest["items_count"] == 0:
+            continue
+
+        rep_name = digest["rep_name"]
+        rep_email = digest["rep_email"]
+        if proj in sent_projects:
+            digest_status = "Sent"
+        elif rep_email:
+            digest_status = "Ready"
+        else:
+            digest_status = "Email missing"
+        next_digest.append({
+            "project": proj,
+            "representative": rep_name,
+            "email": rep_email,
+            "items": digest["items_count"],
+            "status": digest_status,
+        })
+
+    logs = [
+        {
+            "id": l.id,
+            "project": l.project_name,
+            "recipient_email": l.recipient_email,
+            "subject": l.subject,
+            "delivery_mode": l.delivery_mode,
+            "status": l.status,
+            "sent_at": l.sent_at.strftime("%Y-%m-%d %H:%M"),
+        }
+        for l in NotificationLog.objects.all()[:20]
+    ]
+    return Response({"next_digest": next_digest, "logs": logs})
+
+
+def _issue_auth_token(user):
+    signer = TimestampSigner()
+    return signer.sign(str(user.pk))
+
+
+def _normalize_and_validate_email(raw_email):
+    email = (raw_email or "").strip().lower()
+    if not email:
+        raise ValidationError("Email is required.")
+    validate_email(email)
+    return email
+
+
+@api_view(["POST"])
+def login_view(request):
+    try:
+        email = _normalize_and_validate_email(request.data.get("email"))
+    except ValidationError:
+        return Response(
+            {"error": "Please enter a valid email address."},
+            status=http_status.HTTP_400_BAD_REQUEST,
+        )
+
+    password = request.data.get("password") or ""
+    if not password:
+        return Response(
+            {"error": "Password is required."},
+            status=http_status.HTTP_400_BAD_REQUEST,
+        )
+
+    user = User.objects.filter(email__iexact=email).first()
+    if not user or not user.is_active or not user.check_password(password):
+        return Response(
+            {"error": "Invalid email or password."},
+            status=http_status.HTTP_401_UNAUTHORIZED,
+        )
+
+    return Response({
+        "token": _issue_auth_token(user),
+        "user": {"email": user.email},
+    })
+
+
+@api_view(["POST"])
+def register_view(request):
+    try:
+        email = _normalize_and_validate_email(request.data.get("email"))
+    except ValidationError:
+        return Response(
+            {"error": "Please enter a valid email address."},
+            status=http_status.HTTP_400_BAD_REQUEST,
+        )
+
+    password = request.data.get("password") or ""
+    if len(password) < 6:
+        return Response(
+            {"error": "Password must be at least 6 characters."},
+            status=http_status.HTTP_400_BAD_REQUEST,
+        )
+
+    if User.objects.filter(email__iexact=email).exists() or User.objects.filter(username__iexact=email).exists():
+        return Response(
+            {"error": "An account with this email already exists."},
+            status=http_status.HTTP_409_CONFLICT,
+        )
+
+    user = User.objects.create_user(username=email, email=email, password=password)
+    return Response(
+        {
+            "token": _issue_auth_token(user),
+            "user": {"email": user.email},
+        },
+        status=http_status.HTTP_201_CREATED,
+    )

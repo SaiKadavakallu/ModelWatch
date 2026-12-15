@@ -1,0 +1,89 @@
+﻿# Environment variables and secrets
+**/.env
+**/.env.*
+!**/.env.example
+.envrc
+.secrets/
+secrets.json
+*.secret
+*.secrets
+*.token
+token.json
+access_token.json
+refresh_token.json
+credentials.json
+service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.p8
+*.p7b
+*.p7c
+*.crt
+*.cer
+*.der
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Django generated files
+staticfiles/
+media/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+
+# Python testing and coverage
+.pytest_cache/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+coverage.xml
+
+# Node dependencies
+node_modules/
+
+# React build output
+build/
+dist/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.suo
+*.user
+*.swp
+*.swo
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+._*
+
+# PowerPoint temporary lock files
+~$*
+ModelWatch_Presentation.pptx
+
+# Temporary files
+*.tmp
+*.bak
+*.temp
+*.old
