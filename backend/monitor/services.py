@@ -14,11 +14,11 @@ from .models import DeploymentInventory, ApiParameterChange, NotificationLog
 # Public Azure OpenAPI Chat Completions spec snapshots (no Azure login required)
 DEFAULT_PREVIOUS_SPEC_URL = (
     "https://raw.githubusercontent.com/Azure/azure-rest-api-specs/main/"
-    "specification/cognitiveservices/data-plane/AzureOpenAI/inference/stable/2024-06-01/inference.json"
+    "specification/cognitiveservices/data-plane/OpenAIInference/stable/2024-10-21/inference.json"
 )
 DEFAULT_LATEST_SPEC_URL = (
     "https://raw.githubusercontent.com/Azure/azure-rest-api-specs/main/"
-    "specification/cognitiveservices/data-plane/AzureOpenAI/inference/stable/2024-10-21/inference.json"
+    "specification/ai/data-plane/OpenAI.v1/azure-v1-v1-generated.json"
 )
 
 FEED_URL = "https://deprecations.info/v1/feed.json"
@@ -578,12 +578,97 @@ def _resolve_schema_ref(openapi_json, ref):
     return node if isinstance(node, dict) else {}
 
 
+def _collect_schema_properties(openapi_json, schema, seen=None):
+    """Collect properties and required field names across direct schemas and allOf compositions."""
+    if not isinstance(schema, dict):
+        return {}, []
+    if seen is None:
+        seen = set()
+    props = {}
+    required = list(schema.get("required") or [])
+    for item in schema.get("allOf") or []:
+        if not isinstance(item, dict):
+            continue
+        sub = item
+        if "$ref" in item:
+            ref = item["$ref"]
+            if ref in seen:
+                continue
+            seen = seen | {ref}
+            sub = _resolve_schema_ref(openapi_json, ref)
+        sub_props, sub_req = _collect_schema_properties(openapi_json, sub, seen)
+        props.update(sub_props)
+        for req_name in sub_req:
+            if req_name not in required:
+                required.append(req_name)
+    if isinstance(schema.get("properties"), dict):
+        props.update(schema["properties"])
+    return props, required
+
+
+def _normalize_property_schema(openapi_json, prop_schema):
+    """Normalize OpenAPI 3.0/3.2 property schemas by resolving $ref and nullable anyOf/oneOf types."""
+    if not isinstance(prop_schema, dict):
+        return {}
+    normalized = dict(prop_schema)
+
+    def _inspect(node, seen):
+        if not isinstance(node, dict):
+            return None, None
+        if "$ref" in node:
+            ref = node["$ref"]
+            if ref in seen:
+                return None, None
+            return _inspect(_resolve_schema_ref(openapi_json, ref), seen | {ref})
+        node_type = node.get("type")
+        if isinstance(node_type, list):
+            non_null = [t for t in node_type if t != "null"]
+            node_type = non_null[0] if len(non_null) == 1 else "|".join(non_null) or None
+        node_enum = node.get("enum")
+        if node_type or node_enum:
+            return node_type, node_enum
+        for combiner in ("anyOf", "oneOf", "allOf"):
+            branches = node.get(combiner)
+            if not isinstance(branches, list):
+                continue
+            types = []
+            enums = None
+            for branch in branches:
+                bt, be = _inspect(branch, seen)
+                if bt and bt != "null" and bt not in types:
+                    types.append(bt)
+                if be and enums is None:
+                    enums = be
+            if types:
+                resolved_type = types[0] if len(types) == 1 else "|".join(types)
+                return resolved_type, (enums if len(types) == 1 else None)
+        if "properties" in node or "additionalProperties" in node or "unevaluatedProperties" in node:
+            return "object", node_enum
+        return None, node_enum
+
+    if not normalized.get("type") or "enum" not in normalized:
+        inferred_type, inferred_enum = _inspect(prop_schema, set())
+        if not normalized.get("type") and inferred_type:
+            normalized["type"] = inferred_type
+        if "enum" not in normalized and inferred_enum:
+            normalized["enum"] = inferred_enum
+    return normalized
+
+
 def _extract_chat_request_properties(openapi_json):
     """Extract request body properties for Chat Completions from an Azure OpenAPI JSON."""
     schemas = openapi_json.get("components", {}).get("schemas", {}) or openapi_json.get("definitions", {})
-    for key in ("CreateChatCompletionRequest", "ChatCompletionsRequest", "ChatCompletions", "ChatCompletionsOptions"):
-        if key in schemas and "properties" in schemas[key]:
-            return schemas[key]["properties"], schemas[key].get("required", [])
+    for key in (
+        "CreateChatCompletionRequest",
+        "createChatCompletionRequest",
+        "ChatCompletionsRequest",
+        "ChatCompletions",
+        "ChatCompletionsOptions",
+    ):
+        if key in schemas:
+            props, req = _collect_schema_properties(openapi_json, schemas[key])
+            if props:
+                return {k: _normalize_property_schema(openapi_json, v) for k, v in props.items()}, req
 
     # Fallback: inspect paths ending with /chat/completions
     for path_key, path_item in (openapi_json.get("paths") or {}).items():
@@ -601,13 +686,14 @@ def _extract_chat_request_properties(openapi_json):
         if isinstance(req_schema, dict):
             if "$ref" in req_schema:
                 req_schema = _resolve_schema_ref(openapi_json, req_schema["$ref"])
-            if "properties" in req_schema:
-                return req_schema["properties"], req_schema.get("required", [])
+            props, req = _collect_schema_properties(openapi_json, req_schema)
+            if props:
+                return {k: _normalize_property_schema(openapi_json, v) for k, v in props.items()}, req
     return {}, []
 
 
 FALLBACK_PREVIOUS_SPEC = {
-    "info": {"version": "2024-06-01"},
+    "info": {"version": "2024-10-21"},
     "components": {
         "schemas": {
             "CreateChatCompletionRequest": {
@@ -617,9 +703,15 @@ FALLBACK_PREVIOUS_SPEC = {
                     "temperature": {"type": "number"},
                     "top_p": {"type": "number"},
                     "max_tokens": {"type": "integer", "deprecated": False},
+                    "max_completion_tokens": {"type": "integer"},
+                    "frequency_penalty": {"type": "number"},
+                    "presence_penalty": {"type": "number"},
                     "data_sources": {"type": "array"},
                     "seed": {"type": "integer"},
+                    "user": {"type": "string"},
                     "response_format": {"type": "object"},
+                    "function_call": {"type": "string|object", "deprecated": True},
+                    "functions": {"type": "array", "deprecated": True},
                 },
             }
         }
@@ -627,13 +719,14 @@ FALLBACK_PREVIOUS_SPEC = {
 }
 
 FALLBACK_LATEST_SPEC = {
-    "info": {"version": "2024-10-21"},
+    "info": {"version": "v1"},
     "components": {
         "schemas": {
             "CreateChatCompletionRequest": {
-                "required": ["messages"],
+                "required": ["messages", "model"],
                 "properties": {
                     "messages": {"type": "array"},
+                    "model": {"type": "string"},
                     "temperature": {
                         "type": "number",
                         "minimum": 0,
@@ -677,20 +770,35 @@ FALLBACK_LATEST_SPEC = {
                     },
                     "reasoning_effort": {
                         "type": "string",
-                        "enum": ["low", "medium", "high"],
+                        "enum": ["none", "minimal", "low", "medium", "high", "xhigh"],
                         "default": "medium",
                         "description": "Controls how much reasoning compute a reasoning model spends before answering.",
                     },
                     "seed": {
                         "type": "integer",
+                        "deprecated": True,
                         "description": "Enables best-effort deterministic sampling when paired with identical inputs and parameters.",
                     },
+                    "user": {
+                        "type": "string",
+                        "deprecated": True,
+                        "description": "Legacy end-user identifier; deprecated in favor of safety_identifier and prompt_cache_key.",
+                    },
+                    "safety_identifier": {"type": "string"},
                     "response_format": {
                         "type": "object",
                         "enum": ["text", "json_object", "json_schema"],
                         "default": "text",
                         "description": "Forces model output into plain text, a JSON object, or a strict JSON Schema.",
                     },
+                    "function_call": {"type": "string|object", "deprecated": True},
+                    "functions": {"type": "array", "deprecated": True},
+                    "verbosity": {
+                        "type": "string",
+                        "enum": ["low", "medium", "high"],
+                        "description": "Constrains the verbosity of the model's response.",
+                    },
+                    "store": {"type": "boolean"},
                 },
             }
         }
@@ -1022,6 +1130,14 @@ def build_project_digest_items(
     return deployments, lines
 
 
+DEPRECATED_PARAM_REPLACEMENTS = {
+    "max_tokens": "max_completion_tokens",
+    "user": "safety_identifier",
+    "function_call": "tool_choice",
+    "functions": "tools",
+}
+
+
 def refresh_api_parameter_changes(prev_url=DEFAULT_PREVIOUS_SPEC_URL, latest_url=DEFAULT_LATEST_SPEC_URL):
     """Fetch two public Azure OpenAPI specs, diff Chat Completions parameters, and store ApiParameterChange rows."""
     try:
@@ -1057,8 +1173,8 @@ def refresh_api_parameter_changes(prev_url=DEFAULT_PREVIOUS_SPEC_URL, latest_url
                 summary=f"{param} removed from Chat Completions",
                 previous_version=prev_ver,
                 latest_version=latest_ver,
-                previous_snippet={"model": "gpt-4o", "messages": ["..."], param: "..."},
-                latest_snippet={"model": "gpt-4o", "messages": ["..."]},
+                previous_snippet={"model": "", "messages": ["..."], param: "..."},
+                latest_snippet={"model": "", "messages": ["..."]},
                 affected_models=_models_for_parameter(param),
                 spec_source=latest_url,
             )
@@ -1074,8 +1190,8 @@ def refresh_api_parameter_changes(prev_url=DEFAULT_PREVIOUS_SPEC_URL, latest_url
                 summary=f"Optional parameter {param} added",
                 previous_version=prev_ver,
                 latest_version=latest_ver,
-                previous_snippet={"model": "gpt-4o", "messages": ["..."]},
-                latest_snippet={"model": "gpt-4o", "messages": ["..."], param: "..."},
+                previous_snippet={"model": "", "messages": ["..."]},
+                latest_snippet={"model": "", "messages": ["..."], param: "..."},
                 affected_models=_models_for_parameter(param),
                 spec_source=latest_url,
             )
@@ -1115,6 +1231,10 @@ def refresh_api_parameter_changes(prev_url=DEFAULT_PREVIOUS_SPEC_URL, latest_url
                 )
             )
         elif not p_old.get("deprecated") and p_new.get("deprecated"):
+            replacement = DEPRECATED_PARAM_REPLACEMENTS.get(param)
+            latest_snippet = {"model": "", "messages": ["..."]}
+            if replacement and replacement in latest_props:
+                latest_snippet[replacement] = "..."
             changes.append(
                 ApiParameterChange.objects.create(
                     parameter_name=param,
@@ -1123,8 +1243,8 @@ def refresh_api_parameter_changes(prev_url=DEFAULT_PREVIOUS_SPEC_URL, latest_url
                     summary=f"{param} marked deprecated",
                     previous_version=prev_ver,
                     latest_version=latest_ver,
-                    previous_snippet={param: "active"},
-                    latest_snippet={param: "deprecated"},
+                    previous_snippet={"model": "", "messages": ["..."], param: "..."},
+                    latest_snippet=latest_snippet,
                     affected_models=_models_for_parameter(param),
                     spec_source=latest_url,
                 )

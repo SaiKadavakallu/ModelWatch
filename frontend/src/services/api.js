@@ -66,7 +66,36 @@ async function requestJson(path, options = {}) {
     return data;
 }
 
-export const getDashboardSummary = () => requestJson("/dashboard/summary/");
+export const getDashboardSummary = ({
+    kpiDays = 90,
+    upcomingDays = null,
+    project = "all",
+    provider = "all",
+    lifecycleStatus = "all",
+    retirementWindow = "all",
+} = {}) => {
+    const params = new URLSearchParams();
+    if (kpiDays !== null && kpiDays !== "") {
+        params.set("kpi_days", String(kpiDays));
+    }
+    if (upcomingDays !== null && upcomingDays !== "") {
+        params.set("upcoming_days", String(upcomingDays));
+    }
+    if (project && project !== "all") {
+        params.set("project", project);
+    }
+    if (provider && provider !== "all") {
+        params.set("provider", provider);
+    }
+    if (lifecycleStatus && lifecycleStatus !== "all") {
+        params.set("lifecycle_status", lifecycleStatus);
+    }
+    if (retirementWindow && retirementWindow !== "all") {
+        params.set("retirement_window", retirementWindow);
+    }
+    const qs = params.toString();
+    return requestJson(`/dashboard/summary/${qs ? `?${qs}` : ""}`);
+};
 
 export async function uploadInventoryExcel(file) {
     const formData = new FormData();

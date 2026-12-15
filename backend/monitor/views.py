@@ -10,7 +10,7 @@ from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
 from django.core.signing import TimestampSigner
 from django.core.validators import validate_email
-from django.db.models import Count
+from django.db.models import Count, Q
 from .openrouter import ModelComparisonError, compare_models_catalog
 from .services import process_excel_file
 from rest_framework.response import Response
@@ -142,32 +142,202 @@ class ModelComparisonView(APIView):
         return Response(comparison, status=status.HTTP_200_OK)
 
 
+def _compute_lifecycle_status(retirement_date, deprecated_date, today):
+    """Compute lifecycle status from retirement/deprecation dates relative to today."""
+    if retirement_date:
+        return "Unsupported" if retirement_date < today else "Retiring"
+    if deprecated_date:
+        return "Unsupported" if deprecated_date < today else "Retiring"
+    return "Active"
+
+
+def _parse_non_negative_int(value, default=None):
+    """Parse a non-negative integer query parameter, falling back to default on invalid input."""
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 0 else default
+
+
+VALID_LIFECYCLE_FILTERS = {
+    "retiring": "Retiring",
+    "deprecated": "Deprecated",
+    "unsupported": "Unsupported",
+}
+
+VALID_RETIREMENT_WINDOWS = {
+    "already_retired": "Already Retired",
+    "next_30": "Next 30 Days",
+    "next_60": "Next 60 Days",
+    "next_90": "Next 90 Days",
+    "more_than_90": "More Than 90 Days",
+}
+
+
+def _lifecycle_status_q(status_label, today):
+    """Build a Django Q expression matching the existing _compute_lifecycle_status rules."""
+    if status_label == "Unsupported":
+        return (
+            Q(retirement_date__isnull=False, retirement_date__lt=today)
+            | Q(retirement_date__isnull=True, deprecated_date__isnull=False, deprecated_date__lt=today)
+        )
+    if status_label == "Retiring":
+        return (
+            Q(retirement_date__isnull=False, retirement_date__gte=today)
+            | Q(retirement_date__isnull=True, deprecated_date__isnull=False, deprecated_date__gte=today)
+        )
+    if status_label == "Deprecated":
+        return Q(pk__in=[])
+    return Q(retirement_date__isnull=True, deprecated_date__isnull=True)
+
+
+def _retirement_window_q(window_key, today):
+    """Build a Django Q expression for dashboard retirement_window filters."""
+    if window_key == "already_retired":
+        return Q(retirement_date__isnull=False, retirement_date__lte=today)
+    if window_key == "next_30":
+        return Q(
+            retirement_date__isnull=False,
+            retirement_date__gte=today,
+            retirement_date__lte=today + timedelta(days=30),
+        )
+    if window_key == "next_60":
+        return Q(
+            retirement_date__isnull=False,
+            retirement_date__gte=today,
+            retirement_date__lte=today + timedelta(days=60),
+        )
+    if window_key == "next_90":
+        return Q(
+            retirement_date__isnull=False,
+            retirement_date__gte=today,
+            retirement_date__lte=today + timedelta(days=90),
+        )
+    if window_key == "more_than_90":
+        return Q(retirement_date__isnull=False, retirement_date__gt=today + timedelta(days=90))
+    return Q()
+
+
+def _normalize_filter_param(raw_value):
+    cleaned = (raw_value or "").strip()
+    if not cleaned or cleaned.casefold() == "all":
+        return ""
+    return cleaned
+
+
 @api_view(["GET"])
 def dashboard_summary(request):
     today = date.today()
+    kpi_days = _parse_non_negative_int(request.GET.get("kpi_days"), default=90)
+    upcoming_days = _parse_non_negative_int(request.GET.get("upcoming_days"), default=None)
+
+    project_filter = _normalize_filter_param(request.GET.get("project"))
+    provider_filter = _normalize_filter_param(request.GET.get("provider"))
+    raw_lifecycle = _normalize_filter_param(request.GET.get("lifecycle_status"))
+    raw_window = _normalize_filter_param(request.GET.get("retirement_window"))
+
+    lifecycle_filter = ""
+    if raw_lifecycle:
+        lifecycle_filter = VALID_LIFECYCLE_FILTERS.get(raw_lifecycle.casefold(), "")
+        if not lifecycle_filter:
+            return Response(
+                {
+                    "error": (
+                        f"Invalid lifecycle_status '{raw_lifecycle}'. "
+                        "Expected one of: All, Retiring, Deprecated, Unsupported."
+                    )
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+    window_filter = ""
+    if raw_window:
+        window_key = raw_window.casefold()
+        if window_key not in VALID_RETIREMENT_WINDOWS:
+            return Response(
+                {
+                    "error": (
+                        f"Invalid retirement_window '{raw_window}'. "
+                        "Expected one of: all, already_retired, next_30, next_60, next_90, more_than_90."
+                    )
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        window_filter = window_key
+
     in_90_days = today + timedelta(days=90)
+    in_kpi_days = today + timedelta(days=kpi_days)
     in_30_days = today + timedelta(days=30)
 
-    deployments = DeploymentInventory.objects.all()
-    retiring_90 = deployments.filter(retirement_date__isnull=False, retirement_date__lte=in_90_days, retirement_date__gte=today)
-    retiring_30 = deployments.filter(retirement_date__isnull=False, retirement_date__lte=in_30_days, retirement_date__gte=today)
-    deprecated_in_use = deployments.filter(lifecycle_status__in=["Deprecated", "Retiring"])
+    effective_qs = DeploymentInventory.objects.all()
+    if project_filter:
+        effective_qs = effective_qs.filter(project_name__iexact=project_filter)
+    if provider_filter:
+        effective_qs = effective_qs.filter(azure_service__iexact=provider_filter)
+    if window_filter:
+        effective_qs = effective_qs.filter(_retirement_window_q(window_filter, today))
+    if lifecycle_filter:
+        effective_qs = effective_qs.filter(_lifecycle_status_q(lifecycle_filter, today))
+
+    deployments_list = list(effective_qs)
+    retiring_90 = effective_qs.filter(retirement_date__isnull=False, retirement_date__lte=in_90_days, retirement_date__gte=today)
+    retiring_kpi = effective_qs.filter(retirement_date__isnull=False, retirement_date__lte=in_kpi_days, retirement_date__gte=today)
+    retiring_30 = effective_qs.filter(retirement_date__isnull=False, retirement_date__lte=in_30_days, retirement_date__gte=today)
+    deprecated_in_use_rows = [
+        d
+        for d in deployments_list
+        if _compute_lifecycle_status(d.retirement_date, d.deprecated_date, today)
+        in ("Deprecated", "Retiring")
+    ]
+    unsupported_count = sum(
+        1
+        for d in deployments_list
+        if _compute_lifecycle_status(d.retirement_date, d.deprecated_date, today)
+        == "Unsupported"
+    )
+    unique_model_versions = len({
+        (
+            (d.model_name or "").strip().casefold(),
+            (d.model_version or "").strip().casefold(),
+        )
+        for d in deployments_list
+        if (d.model_name or "").strip()
+    })
+    attention_q = _lifecycle_status_q("Retiring", today) | _lifecycle_status_q("Unsupported", today)
+    projects_affected = (
+        effective_qs.filter(attention_q)
+        .exclude(project_name="")
+        .aggregate(total=Count("project_name", distinct=True))["total"]
+        or 0
+    )
     breaking_changes = ApiParameterChange.objects.filter(severity="Breaking")
+
+    upcoming_qs = effective_qs.filter(retirement_date__isnull=False)
+    if upcoming_days is not None:
+        upcoming_qs = upcoming_qs.filter(
+            retirement_date__gte=today,
+            retirement_date__lte=today + timedelta(days=upcoming_days),
+        )
 
     upcoming = [
         {
+            "deployment_id": d.deployment_id,
             "model": d.model_name,
             "version": d.model_version,
             "project": d.project_name,
+            "provider": d.azure_service,
+            "retirement_date": d.retirement_date.isoformat() if d.retirement_date else None,
             "retires_in_days": (d.retirement_date - today).days,
             "successor": d.successor_model,
         }
-        for d in deployments.filter(retirement_date__isnull=False).order_by("retirement_date")
+        for d in upcoming_qs.order_by("retirement_date")
     ]
 
-    deployments_list = list(deployments)
     api_changes = []
-    for c in ApiParameterChange.objects.all()[:4]:
+    for c in ApiParameterChange.objects.all():
         matching, matched_models = match_deployments_for_api_change(c, deployments_list)
         api_changes.append({
             "id": c.id,
@@ -179,14 +349,46 @@ def dashboard_summary(request):
             "affected_deployments": len(matching),
         })
 
+    distinct_meta = DeploymentInventory.objects.values_list("project_name", "azure_service").distinct()
+    available_projects = sorted(
+        {p.strip() for p, _ in distinct_meta if p and p.strip()},
+        key=str.casefold,
+    )
+    available_providers = sorted(
+        {prov.strip() for _, prov in distinct_meta if prov and prov.strip()},
+        key=str.casefold,
+    )
+
     return Response({
         "kpis": {
+            "total_deployments": len(deployments_list),
             "retiring_within_90_days": retiring_90.count(),
+            "retiring_within_days": retiring_kpi.count(),
+            "retiring_window_days": kpi_days,
             "retiring_this_month": retiring_30.count(),
-            "deprecated_in_use": deprecated_in_use.count(),
+            "deprecated_in_use": len(deprecated_in_use_rows),
+            "unsupported_deployments": unsupported_count,
+            "unique_model_versions": unique_model_versions,
+            "projects_affected": projects_affected,
             "breaking_api_changes": breaking_changes.count(),
-            "emails_queued": deprecated_in_use.exclude(rep_email="").count(),
+            "emails_queued": sum(1 for d in deprecated_in_use_rows if (d.rep_email or "").strip()),
         },
+        "filters": {
+            "project": project_filter or "all",
+            "provider": provider_filter or "all",
+            "lifecycle_status": lifecycle_filter or "all",
+            "retirement_window": window_filter or "all",
+        },
+        "filter_options": {
+            "projects": available_projects,
+            "providers": available_providers,
+            "lifecycle_statuses": ["Retiring", "Deprecated", "Unsupported"],
+            "retirement_windows": [
+                {"value": key, "label": label}
+                for key, label in VALID_RETIREMENT_WINDOWS.items()
+            ],
+        },
+        "upcoming_window_days": upcoming_days,
         "upcoming_retirements": upcoming,
         "api_parameter_changes": api_changes,
         "last_sync": "today",
@@ -277,12 +479,7 @@ def lifecycle_list(request):
     for g in grouped_rows.values():
         ret = g["retirement_date"]
         dep = g["deprecated_date"]
-        if ret:
-            computed_status = "Unsupported" if ret < today else "Retiring"
-        elif dep:
-            computed_status = "Unsupported" if dep < today else "Retiring"
-        else:
-            computed_status = "Active"
+        computed_status = _compute_lifecycle_status(ret, dep, today)
         if status_filter != "All" and not computed_status.lower() == status_filter.lower():
             continue
         rows.append({

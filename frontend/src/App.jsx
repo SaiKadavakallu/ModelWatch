@@ -238,6 +238,7 @@ import {
     Bell,
     Clock,
     Database,
+    GitCompare,
     LayoutDashboard,
     LogOut,
     PanelLeftClose,
@@ -247,6 +248,7 @@ import {
 import DashboardView from "./components/DashboardView";
 import InventoryView from "./components/InventoryView";
 import LifecycleView from "./components/LifecycleView";
+import ApiChangesView from "./components/ApiChangesView";
 import ParameterGuideView from "./components/ParameterGuideView";
 import NotificationsView from "./components/NotificationsView";
 import LoginView from "./components/LoginView";
@@ -272,6 +274,7 @@ const NAV_ITEMS = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
     { id: "inventory", label: "Inventory", icon: Database },
     { id: "lifecycle", label: "Lifecycle", icon: Clock },
+    { id: "api-changes", label: "API Changes", icon: GitCompare },
     { id: "parameter-guide", label: "Parameter Guide", icon: Sliders },
     { id: "notifications", label: "Notifications", icon: Bell },
 ];
@@ -382,6 +385,7 @@ export default function App() {
                     )}
                     {activeSection === "inventory" && <InventoryView />}
                     {activeSection === "lifecycle" && <LifecycleView />}
+                    {activeSection === "api-changes" && <ApiChangesView />}
                     {activeSection === "parameter-guide" && <ParameterGuideView />}
                     {activeSection === "notifications" && <NotificationsView />}
                 </div>

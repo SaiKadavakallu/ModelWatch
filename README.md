@@ -19,8 +19,9 @@ upcoming work and plan migrations.
   successor model information.
 - Compare model metadata including context limits, pricing, modalities, and
   supported parameters using public model catalogs.
-- View a Dashboard summary of detected Azure OpenAPI Chat Completions
-  parameter changes and their affected inventory models and projects.
+- Review detected Azure OpenAPI Chat Completions parameter changes and their
+  affected inventory models and projects on the API Changes page, with a
+  summary on the Dashboard.
 - Explore parameter guidance and lint Chat Completions request parameters.
 - Preview project notification digests, send messages using Microsoft Graph
   when configured, and view notification history.

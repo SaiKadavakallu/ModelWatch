@@ -30,6 +30,9 @@ from .normalization import (
     strip_recognized_date_suffix,
 )
 from .services import (
+    DEFAULT_LATEST_SPEC_URL,
+    DEFAULT_PREVIOUS_SPEC_URL,
+    _extract_chat_request_properties,
     build_deprecation_matcher,
     fetch_azure_deprecations,
     match_deprecated_models,
@@ -1262,6 +1265,202 @@ class ApiParameterChangesInventoryMatchTests(TestCase):
         self.assertNotIn("whisper", stale_by_param["data_sources"]["affected_models"])
 
 
+class AzureOpenApiSpecComparisonTests(TestCase):
+    def setUp(self):
+        cache.clear()
+
+    def tearDown(self):
+        cache.clear()
+
+    def test_default_spec_urls_point_to_official_2024_10_21_and_v1_specs(self):
+        self.assertIn("specification/cognitiveservices/data-plane/OpenAIInference/stable/2024-10-21/inference.json", DEFAULT_PREVIOUS_SPEC_URL)
+        self.assertIn("specification/ai/data-plane/OpenAI.v1/azure-v1-v1-generated.json", DEFAULT_LATEST_SPEC_URL)
+
+    def test_refresh_compares_allof_2024_10_21_and_openapi32_v1_specs_without_false_type_changes(self):
+        prev_spec = {
+            "info": {"version": "2024-10-21"},
+            "components": {
+                "schemas": {
+                    "chatCompletionsRequestCommon": {
+                        "properties": {
+                            "temperature": {"type": "number"},
+                            "max_tokens": {"type": "integer"},
+                            "user": {"type": "string"},
+                        }
+                    },
+                    "createChatCompletionRequest": {
+                        "allOf": [
+                            {"$ref": "#/components/schemas/chatCompletionsRequestCommon"},
+                            {
+                                "required": ["messages"],
+                                "properties": {
+                                    "messages": {"type": "array"},
+                                    "data_sources": {"type": "array"},
+                                    "seed": {"type": "integer"},
+                                    "function_call": {
+                                        "oneOf": [
+                                            {"type": "string", "enum": ["none", "auto"]},
+                                            {"type": "object"},
+                                        ],
+                                        "deprecated": True,
+                                    },
+                                },
+                            },
+                        ]
+                    },
+                }
+            },
+        }
+        latest_spec = {
+            "openapi": "3.2.0",
+            "info": {"version": "v1"},
+            "components": {
+                "schemas": {
+                    "OpenAI.ReasoningEffort": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["none", "low", "medium", "high"]},
+                            {"type": "null"},
+                        ]
+                    },
+                    "OpenAI.ChatCompletionFunctionCallOption": {
+                        "type": "object",
+                        "properties": {"name": {"type": "string"}},
+                    },
+                }
+            },
+            "paths": {
+                "/chat/completions": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "required": ["messages", "model"],
+                                        "properties": {
+                                            "messages": {"type": "array"},
+                                            "model": {"type": "string"},
+                                            "temperature": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                                            "max_tokens": {
+                                                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                                                "deprecated": True,
+                                            },
+                                            "max_completion_tokens": {
+                                                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                                            },
+                                            "seed": {
+                                                "anyOf": [{"type": "integer", "format": "int64"}, {"type": "null"}],
+                                                "deprecated": True,
+                                            },
+                                            "user": {"type": "string", "deprecated": True},
+                                            "safety_identifier": {"type": "string"},
+                                            "reasoning_effort": {"$ref": "#/components/schemas/OpenAI.ReasoningEffort"},
+                                            "function_call": {
+                                                "oneOf": [
+                                                    {"type": "string", "enum": ["none", "auto"]},
+                                                    {"$ref": "#/components/schemas/OpenAI.ChatCompletionFunctionCallOption"},
+                                                ],
+                                                "deprecated": True,
+                                            },
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+
+        prev_props, _ = _extract_chat_request_properties(prev_spec)
+        latest_props, _ = _extract_chat_request_properties(latest_spec)
+        self.assertEqual(prev_props["max_tokens"]["type"], "integer")
+        self.assertEqual(latest_props["max_tokens"]["type"], "integer")
+        self.assertEqual(latest_props["reasoning_effort"]["type"], "string")
+        self.assertEqual(latest_props["reasoning_effort"]["enum"], ["none", "low", "medium", "high"])
+
+        def fake_get(url, timeout=15):
+            resp = Mock()
+            resp.raise_for_status.return_value = None
+            if url == DEFAULT_PREVIOUS_SPEC_URL:
+                resp.json.return_value = prev_spec
+            elif url == DEFAULT_LATEST_SPEC_URL:
+                resp.json.return_value = latest_spec
+            elif "openrouter.ai" in url:
+                resp.json.return_value = {"data": []}
+            else:
+                raise AssertionError(f"Unexpected URL: {url}")
+            return resp
+
+        with patch("monitor.services.requests.get", side_effect=fake_get):
+            count = refresh_api_parameter_changes()
+
+        self.assertGreater(count, 0)
+        by_param = {c.parameter_name: c for c in ApiParameterChange.objects.all()}
+        self.assertEqual(by_param["data_sources"].change_type, "removed")
+        self.assertEqual(by_param["max_tokens"].change_type, "deprecated")
+        self.assertEqual(by_param["max_tokens"].severity, "Warning")
+        self.assertEqual(by_param["seed"].change_type, "deprecated")
+        self.assertEqual(by_param["user"].change_type, "deprecated")
+        self.assertEqual(by_param["reasoning_effort"].change_type, "added")
+        self.assertNotIn("temperature", by_param)
+        self.assertNotIn("function_call", by_param)
+        self.assertEqual(by_param["max_tokens"].previous_version, "2024-10-21")
+        self.assertEqual(by_param["max_tokens"].latest_version, "v1")
+        self.assertEqual(
+            by_param["max_tokens"].previous_snippet,
+            {"model": "", "messages": ["..."], "max_tokens": "..."},
+        )
+        self.assertEqual(
+            by_param["max_tokens"].latest_snippet,
+            {"model": "", "messages": ["..."], "max_completion_tokens": "..."},
+        )
+        self.assertEqual(
+            by_param["user"].latest_snippet,
+            {"model": "", "messages": ["..."], "safety_identifier": "..."},
+        )
+        self.assertEqual(
+            by_param["seed"].latest_snippet,
+            {"model": "", "messages": ["..."]},
+        )
+
+    def test_fallback_specs_preserve_2024_10_21_to_v1_comparison_and_deprecation_detection(self):
+        def fake_get(url, timeout=15):
+            if "openrouter.ai" in url:
+                resp = Mock()
+                resp.raise_for_status.return_value = None
+                resp.json.return_value = {"data": []}
+                return resp
+            raise requests.RequestException("network unavailable")
+
+        with patch("monitor.services.requests.get", side_effect=fake_get):
+            refresh_api_parameter_changes()
+
+        by_param = {c.parameter_name: c for c in ApiParameterChange.objects.all()}
+        self.assertEqual(by_param["data_sources"].change_type, "removed")
+        self.assertEqual(by_param["max_tokens"].change_type, "deprecated")
+        self.assertEqual(by_param["seed"].change_type, "deprecated")
+        self.assertEqual(by_param["user"].change_type, "deprecated")
+        self.assertEqual(by_param["max_tokens"].previous_version, "2024-10-21")
+        self.assertEqual(by_param["max_tokens"].latest_version, "v1")
+        self.assertEqual(
+            by_param["max_tokens"].previous_snippet,
+            {"model": "", "messages": ["..."], "max_tokens": "..."},
+        )
+        self.assertEqual(
+            by_param["max_tokens"].latest_snippet,
+            {"model": "", "messages": ["..."], "max_completion_tokens": "..."},
+        )
+        self.assertEqual(
+            by_param["user"].latest_snippet,
+            {"model": "", "messages": ["..."], "safety_identifier": "..."},
+        )
+        self.assertEqual(
+            by_param["seed"].latest_snippet,
+            {"model": "", "messages": ["..."]},
+        )
+
+
 class DashboardSummaryTests(TestCase):
     def test_upcoming_retirements_returns_all_models(self):
         today = date.today()
@@ -1277,6 +1476,276 @@ class DashboardSummaryTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data["upcoming_retirements"]), 6)
+
+    def test_dashboard_summary_supports_custom_kpi_and_upcoming_days(self):
+        today = date.today()
+        for idx, offset in enumerate([-5, 10, 35, 65, 100]):
+            DeploymentInventory.objects.create(
+                project_name=f"Project {idx}",
+                deployment_id=f"dep-window-{idx}",
+                model_name=f"model-{offset}",
+                retirement_date=today + timedelta(days=offset),
+            )
+
+        client = APIClient()
+
+        res_30 = client.get("/api/v1/dashboard/summary/?kpi_days=30&upcoming_days=30")
+        self.assertEqual(res_30.status_code, 200)
+        self.assertEqual(res_30.data["kpis"]["retiring_window_days"], 30)
+        self.assertEqual(res_30.data["kpis"]["retiring_within_days"], 1)
+        self.assertEqual(res_30.data["kpis"]["retiring_within_90_days"], 3)
+        self.assertEqual(res_30.data["upcoming_window_days"], 30)
+        self.assertEqual([r["model"] for r in res_30.data["upcoming_retirements"]], ["model-10"])
+
+        res_65 = client.get("/api/v1/dashboard/summary/?kpi_days=65&upcoming_days=65")
+        self.assertEqual(res_65.status_code, 200)
+        self.assertEqual(res_65.data["kpis"]["retiring_within_days"], 3)
+        self.assertEqual(
+            [r["model"] for r in res_65.data["upcoming_retirements"]],
+            ["model-10", "model-35", "model-65"],
+        )
+
+        res_invalid = client.get("/api/v1/dashboard/summary/?kpi_days=abc&upcoming_days=-3")
+        self.assertEqual(res_invalid.status_code, 200)
+        self.assertEqual(res_invalid.data["kpis"]["retiring_window_days"], 90)
+        self.assertEqual(res_invalid.data["kpis"]["retiring_within_days"], 3)
+        self.assertIsNone(res_invalid.data["upcoming_window_days"])
+        self.assertEqual(len(res_invalid.data["upcoming_retirements"]), 5)
+
+    def test_dashboard_summary_returns_all_api_parameter_changes(self):
+        for idx in range(7):
+            ApiParameterChange.objects.create(
+                parameter_name=f"param_{idx}",
+                change_type="added",
+                severity="Info",
+                summary=f"Optional parameter param_{idx} added",
+                previous_version="2024-10-21",
+                latest_version="v1",
+            )
+
+        response = APIClient().get("/api/v1/dashboard/summary/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data["api_parameter_changes"]), 7)
+
+    def test_dashboard_deprecated_in_use_computes_status_from_today(self):
+        today = date.today()
+        # Stored as Retiring, but retirement date already passed -> Unsupported (excluded)
+        DeploymentInventory.objects.create(
+            project_name="Project Past",
+            deployment_id="dep-past-stale",
+            model_name="gemini-4-argon",
+            lifecycle_status="Retiring",
+            retirement_date=today - timedelta(days=1),
+            rep_email="owner@example.com",
+        )
+        # Future retirement date -> Retiring (included)
+        DeploymentInventory.objects.create(
+            project_name="Project Future",
+            deployment_id="dep-future",
+            model_name="gpt-4o",
+            lifecycle_status="Active",
+            retirement_date=today + timedelta(days=20),
+            rep_email="owner@example.com",
+        )
+        # No dates -> Active (excluded)
+        DeploymentInventory.objects.create(
+            project_name="Project Active",
+            deployment_id="dep-active",
+            model_name="gpt-4.1",
+            lifecycle_status="Active",
+            rep_email="owner@example.com",
+        )
+
+        response = APIClient().get("/api/v1/dashboard/summary/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["kpis"]["deprecated_in_use"], 1)
+        self.assertEqual(response.data["kpis"]["emails_queued"], 1)
+
+    def test_dashboard_total_unsupported_and_unique_model_version_kpis(self):
+        today = date.today()
+        # Same model+version across 2 projects -> 2 deployments, 1 unique model+version
+        DeploymentInventory.objects.create(
+            project_name="Project A",
+            deployment_id="dep-a-4o",
+            model_name="gpt-4o",
+            model_version="2024-08-06",
+            retirement_date=today + timedelta(days=30),
+        )
+        DeploymentInventory.objects.create(
+            project_name="Project B",
+            deployment_id="dep-b-4o",
+            model_name="GPT-4o",
+            model_version="2024-08-06",
+            retirement_date=today + timedelta(days=30),
+        )
+        # Different version of same model -> counts as another unique model+version
+        DeploymentInventory.objects.create(
+            project_name="Project C",
+            deployment_id="dep-c-4o-v2",
+            model_name="gpt-4o",
+            model_version="2024-11-20",
+            retirement_date=today - timedelta(days=2),
+        )
+        # Stale stored status with past retirement date -> Unsupported
+        DeploymentInventory.objects.create(
+            project_name="Project D",
+            deployment_id="dep-d-gemini",
+            model_name="gemini-4-argon",
+            lifecycle_status="Retiring",
+            retirement_date=today - timedelta(days=1),
+        )
+
+        response = APIClient().get("/api/v1/dashboard/summary/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["kpis"]["total_deployments"], 4)
+        self.assertEqual(response.data["kpis"]["unsupported_deployments"], 2)
+        self.assertEqual(response.data["kpis"]["unique_model_versions"], 3)
+        self.assertEqual(response.data["kpis"]["deprecated_in_use"], 2)
+        self.assertEqual(response.data["kpis"]["projects_affected"], 4)
+
+    def test_dashboard_global_filters_and_projects_affected_kpi(self):
+        today = date.today()
+        # Same model in two projects (AIT + CFC) -> 2 deployments, 2 affected projects
+        DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="ait-gpt-4o",
+            model_name="gpt-4o",
+            azure_service="Azure",
+            retirement_date=today + timedelta(days=20),
+            rep_email="ait@example.com",
+        )
+        DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="ait-gpt-4o-mini",
+            model_name="gpt-4o-mini",
+            azure_service="Azure",
+            retirement_date=today + timedelta(days=75),
+            rep_email="ait@example.com",
+        )
+        DeploymentInventory.objects.create(
+            project_name="CFC",
+            deployment_id="cfc-gpt-4o",
+            model_name="gpt-4o",
+            azure_service="Azure",
+            retirement_date=today + timedelta(days=120),
+            rep_email="cfc@example.com",
+        )
+        # Other provider, past retirement (Unsupported)
+        DeploymentInventory.objects.create(
+            project_name="Lab",
+            deployment_id="lab-claude",
+            model_name="claude-opus-4-5",
+            azure_service="anthropic",
+            retirement_date=today - timedelta(days=2),
+            rep_email="lab@example.com",
+        )
+        # Retired today -> counts in already_retired (<= today) and Unsupported (< today? No: today == today -> Retiring)
+        DeploymentInventory.objects.create(
+            project_name="Ops",
+            deployment_id="ops-gemini",
+            model_name="gemini-4-argon",
+            azure_service="google",
+            retirement_date=today,
+        )
+        # Active project (no dates) -> excluded from projects_affected, included in total_deployments
+        DeploymentInventory.objects.create(
+            project_name="Sandbox",
+            deployment_id="sb-active",
+            model_name="gpt-4.1",
+            azure_service="openai",
+        )
+
+        client = APIClient()
+
+        # 1. Default organization-wide view
+        default_res = client.get("/api/v1/dashboard/summary/")
+        self.assertEqual(default_res.status_code, 200)
+        self.assertEqual(default_res.data["kpis"]["total_deployments"], 6)
+        self.assertEqual(default_res.data["kpis"]["projects_affected"], 4)
+        self.assertEqual(
+            default_res.data["filter_options"]["projects"],
+            ["AIT", "CFC", "Lab", "Ops", "Sandbox"],
+        )
+        self.assertEqual(
+            default_res.data["filter_options"]["providers"],
+            ["anthropic", "Azure", "google", "openai"],
+        )
+
+        # 2. Project filter
+        ait_res = client.get("/api/v1/dashboard/summary/?project=AIT")
+        self.assertEqual(ait_res.status_code, 200)
+        self.assertEqual(ait_res.data["kpis"]["total_deployments"], 2)
+        self.assertEqual(ait_res.data["kpis"]["projects_affected"], 1)
+        self.assertEqual(len(ait_res.data["upcoming_retirements"]), 2)
+
+        # 3. Provider filter
+        anth_res = client.get("/api/v1/dashboard/summary/?provider=anthropic")
+        self.assertEqual(anth_res.status_code, 200)
+        self.assertEqual(anth_res.data["kpis"]["total_deployments"], 1)
+        self.assertEqual(anth_res.data["kpis"]["unsupported_deployments"], 1)
+        self.assertEqual(anth_res.data["kpis"]["projects_affected"], 1)
+
+        # 4. Lifecycle status filter
+        unsup_res = client.get("/api/v1/dashboard/summary/?lifecycle_status=Unsupported")
+        self.assertEqual(unsup_res.status_code, 200)
+        self.assertEqual(unsup_res.data["kpis"]["total_deployments"], 1)
+        self.assertEqual([r["model"] for r in unsup_res.data["upcoming_retirements"]], ["claude-opus-4-5"])
+
+        dep_res = client.get("/api/v1/dashboard/summary/?lifecycle_status=Deprecated")
+        self.assertEqual(dep_res.status_code, 200)
+        self.assertEqual(dep_res.data["kpis"]["total_deployments"], 0)
+        self.assertEqual(dep_res.data["kpis"]["projects_affected"], 0)
+
+        # 5. Retirement windows (already_retired, next_30, next_60, next_90, more_than_90)
+        self.assertEqual(
+            [r["model"] for r in client.get("/api/v1/dashboard/summary/?retirement_window=already_retired").data["upcoming_retirements"]],
+            ["claude-opus-4-5", "gemini-4-argon"],
+        )
+        self.assertEqual(
+            [r["model"] for r in client.get("/api/v1/dashboard/summary/?retirement_window=next_30").data["upcoming_retirements"]],
+            ["gemini-4-argon", "gpt-4o"],
+        )
+        self.assertEqual(
+            [r["model"] for r in client.get("/api/v1/dashboard/summary/?retirement_window=next_60").data["upcoming_retirements"]],
+            ["gemini-4-argon", "gpt-4o"],
+        )
+        self.assertEqual(
+            [r["model"] for r in client.get("/api/v1/dashboard/summary/?retirement_window=next_90").data["upcoming_retirements"]],
+            ["gemini-4-argon", "gpt-4o", "gpt-4o-mini"],
+        )
+        self.assertEqual(
+            [r["model"] for r in client.get("/api/v1/dashboard/summary/?retirement_window=more_than_90").data["upcoming_retirements"]],
+            ["gpt-4o"],
+        )
+
+        # 6. Combined AND logic (Project=AIT & Provider=Azure & Lifecycle=Retiring & Window=next_90)
+        combo_res = client.get(
+            "/api/v1/dashboard/summary/?project=AIT&provider=Azure&lifecycle_status=Retiring&retirement_window=next_90"
+        )
+        self.assertEqual(combo_res.status_code, 200)
+        self.assertEqual(combo_res.data["kpis"]["total_deployments"], 2)
+        self.assertEqual(combo_res.data["kpis"]["projects_affected"], 1)
+
+        # Active project filtered by next_30 excludes missing retirement_date -> empty state, filter_options preserved
+        empty_res = client.get("/api/v1/dashboard/summary/?project=Sandbox&retirement_window=next_30")
+        self.assertEqual(empty_res.status_code, 200)
+        self.assertEqual(empty_res.data["kpis"]["total_deployments"], 0)
+        self.assertEqual(empty_res.data["kpis"]["projects_affected"], 0)
+        self.assertEqual(empty_res.data["upcoming_retirements"], [])
+        self.assertEqual(empty_res.data["filter_options"]["projects"], ["AIT", "CFC", "Lab", "Ops", "Sandbox"])
+
+        # 7. Validation errors on invalid filter enum values
+        self.assertEqual(
+            client.get("/api/v1/dashboard/summary/?lifecycle_status=Bogus").status_code,
+            400,
+        )
+        self.assertEqual(
+            client.get("/api/v1/dashboard/summary/?retirement_window=next_15").status_code,
+            400,
+        )
 
 
 class LifecycleStatusTests(TestCase):
