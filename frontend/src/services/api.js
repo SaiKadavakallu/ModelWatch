@@ -105,8 +105,18 @@ export async function uploadInventoryExcel(file) {
 
 export const getInventory = () => requestJson("/inventory/");
 
+export const deleteInventoryDeployment = (id) =>
+    requestJson(`/inventory/${id}/`, { method: "DELETE" });
+
 export const getLifecycleModels = (status = "All") =>
     requestJson(`/lifecycle/?status=${encodeURIComponent(status)}`);
+
+export const deleteLifecycleModels = (deploymentIds) =>
+    requestJson("/lifecycle/delete/", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deployment_ids: deploymentIds }),
+    });
 
 export const refreshParamChanges = () =>
     requestJson("/param-changes/refresh/", { method: "POST" });

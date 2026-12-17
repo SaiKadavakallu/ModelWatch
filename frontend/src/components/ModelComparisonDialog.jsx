@@ -7,7 +7,7 @@ function formatValue(value) {
     return String(value);
 }
 
-function ComparisonMetric({ label, metric, pricing = false }) {
+function ComparisonMetric({ label, metric, pricing = false, originalName, replacementName }) {
     const format = (side) => {
         if (pricing) {
             const amount = metric[`${side}_per_million_tokens`];
@@ -33,8 +33,8 @@ function ComparisonMetric({ label, metric, pricing = false }) {
         <div className="comparison-metric">
             <strong>{label}</strong>
             <div className="comparison-metric-values">
-                <span><b>Original</b>{format("original")}</span>
-                <span><b>Replacement</b>{format("replacement")}</span>
+                <span><b>{originalName}</b>{format("original")}</span>
+                <span><b>{replacementName}</b>{format("replacement")}</span>
                 <span className={`comparison-change ${metric.change}`}>
                     {changeLabels[metric.change] || "Not comparable"}
                 </span>
@@ -43,7 +43,7 @@ function ComparisonMetric({ label, metric, pricing = false }) {
     );
 }
 
-function ComparisonList({ title, comparison }) {
+function ComparisonList({ title, comparison, originalName, replacementName }) {
     const statusText = (side) => (
         comparison[`${side}_status`] === "not_listed"
             ? "Not listed in source metadata"
@@ -55,18 +55,18 @@ function ComparisonList({ title, comparison }) {
             <h4>{title}</h4>
             {(statusText("original") || statusText("replacement")) && (
                 <p className="comparison-note">
-                    {statusText("original") && <>Original: {statusText("original")}. </>}
-                    {statusText("replacement") && <>Replacement: {statusText("replacement")}.</>}
+                    {statusText("original") && <>{originalName}: {statusText("original")}. </>}
+                    {statusText("replacement") && <>{replacementName}: {statusText("replacement")}.</>}
                 </p>
             )}
             {comparison.shared.length > 0 && (
                 <p><b>Listed for both:</b> {comparison.shared.join(", ")}</p>
             )}
             {comparison.original_only.length > 0 && (
-                <p><b>Listed only for original:</b> {comparison.original_only.join(", ")}</p>
+                <p><b>Listed only for {originalName}:</b> {comparison.original_only.join(", ")}</p>
             )}
             {comparison.replacement_only.length > 0 && (
-                <p><b>Listed only for replacement:</b> {comparison.replacement_only.join(", ")}</p>
+                <p><b>Listed only for {replacementName}:</b> {comparison.replacement_only.join(", ")}</p>
             )}
             {comparison.shared.length === 0 &&
                 comparison.original_only.length === 0 &&
@@ -79,7 +79,7 @@ function ComparisonList({ title, comparison }) {
     );
 }
 
-function SupportedParametersTable({ comparison }) {
+function SupportedParametersTable({ comparison, originalName, replacementName }) {
     const originalListed = comparison.original_status === "listed";
     const replacementListed = comparison.replacement_status === "listed";
     const originalParameters = Array.isArray(comparison.original)
@@ -105,11 +105,11 @@ function SupportedParametersTable({ comparison }) {
         return (
             <p className="comparison-note">
                 {originalListed
-                    ? "Original metadata lists no parameters."
-                    : "Original parameter metadata is not listed."}{" "}
+                    ? `${originalName} metadata lists no parameters.`
+                    : `${originalName} parameter metadata is not listed.`}{" "}
                 {replacementListed
-                    ? "Replacement metadata lists no parameters."
-                    : "Replacement parameter metadata is not listed."}
+                    ? `${replacementName} metadata lists no parameters.`
+                    : `${replacementName} parameter metadata is not listed.`}
             </p>
         );
     }
@@ -138,13 +138,13 @@ function SupportedParametersTable({ comparison }) {
             <div className="parameter-table-wrapper">
                 <table className="parameter-table">
                     <caption className="visually-hidden">
-                        Supported parameters listed for the original and replacement models
+                        Supported parameters listed for {originalName} and {replacementName}
                     </caption>
                     <thead>
                         <tr>
                             <th scope="col">PARAMETER</th>
-                            <th scope="col">ORIGINAL</th>
-                            <th scope="col">REPLACEMENT</th>
+                            <th scope="col">{originalName}</th>
+                            <th scope="col">{replacementName}</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -188,6 +188,16 @@ export default function ModelComparisonDialog({
 
     const comparison = result?.comparison;
     const sourceLabel = result?.source ? `${result.source} METADATA` : "MODEL METADATA";
+    const originalName =
+        selected?.original ||
+        comparison?.model_information?.original?.name ||
+        comparison?.model_information?.original?.openrouter_id ||
+        "Original model";
+    const replacementName =
+        selected?.replacement ||
+        comparison?.model_information?.replacement?.name ||
+        comparison?.model_information?.replacement?.openrouter_id ||
+        "Replacement model";
 
     return (
         <div
@@ -274,10 +284,14 @@ export default function ModelComparisonDialog({
                             <ComparisonMetric
                                 label="Context length"
                                 metric={comparison.limits.context_length}
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                             <ComparisonMetric
                                 label="Maximum completion tokens"
                                 metric={comparison.limits.max_completion_tokens}
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                         </section>
 
@@ -291,11 +305,15 @@ export default function ModelComparisonDialog({
                                 label="Input"
                                 metric={comparison.pricing.input}
                                 pricing
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                             <ComparisonMetric
                                 label="Output"
                                 metric={comparison.pricing.output}
                                 pricing
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                         </section>
 
@@ -304,10 +322,14 @@ export default function ModelComparisonDialog({
                             <ComparisonList
                                 title="Input modalities"
                                 comparison={comparison.modalities.input}
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                             <ComparisonList
                                 title="Output modalities"
                                 comparison={comparison.modalities.output}
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                         </section>
 
@@ -315,6 +337,8 @@ export default function ModelComparisonDialog({
                             <h3>Supported parameters</h3>
                             <SupportedParametersTable
                                 comparison={comparison.supported_parameters}
+                                originalName={originalName}
+                                replacementName={replacementName}
                             />
                         </section>
                     </div>

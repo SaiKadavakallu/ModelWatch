@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { getInventory, uploadInventoryExcel } from "../services/api";
+import { deleteInventoryDeployment, getInventory, uploadInventoryExcel } from "../services/api";
+import RowDeleteAction from "./RowDeleteAction";
+import { capitalizeFirst } from "../utils/format";
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024;
 
@@ -11,10 +13,27 @@ export default function InventoryView() {
     const [analyzing, setAnalyzing] = useState(false);
     const [statusMsg, setStatusMsg] = useState("");
     const [error, setError] = useState("");
+    const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+    const [deletingId, setDeletingId] = useState(null);
 
     const load = () => getInventory().then((d) => setDeployments(d.deployments || [])).catch((e) => setError(e.message));
 
     useEffect(() => { load(); }, []);
+
+    const handleDeleteDeployment = async (deployment) => {
+        setDeletingId(deployment.id);
+        setError("");
+        setStatusMsg("");
+        try {
+            await deleteInventoryDeployment(deployment.id);
+            await load();
+            setConfirmDeleteId(null);
+        } catch (err) {
+            setError(err.message || "Unable to delete the selected deployment.");
+        } finally {
+            setDeletingId(null);
+        }
+    };
 
     const stageFile = (file) => {
         if (!file) return;
@@ -144,7 +163,7 @@ export default function InventoryView() {
 
             <div className="panel-card fill-panel">
                 <div className="scroll-area inventory-table-scroll">
-                    <table className="clean-table sticky-table">
+                    <table className="clean-table sticky-table inventory-table">
                         <thead>
                             <tr>
                                 <th>Deployment</th>
@@ -153,12 +172,13 @@ export default function InventoryView() {
                                 <th>Project</th>
                                 <th>Provider</th>
                                 <th>Representative</th>
+                                <th>Action</th>
                             </tr>
                         </thead>
                         <tbody>
                             {deployments.length === 0 ? (
                                 <tr>
-                                    <td colSpan={6} className="muted-subtitle">
+                                    <td colSpan={7} className="muted-subtitle">
                                         No deployments uploaded yet.
                                     </td>
                                 </tr>
@@ -170,13 +190,21 @@ export default function InventoryView() {
                                             <td className="link-text">{d.deployment_id}</td>
                                             <td>{d.model}</td>
                                             <td>{d.version}</td>
-                                            <td>{d.project}</td>
-                                            <td>
-                                                {provider
-                                                    ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)}`
-                                                    : "—"}
-                                            </td>
+                                            <td>{capitalizeFirst(d.project)}</td>
+                                            <td>{capitalizeFirst(provider) || "—"}</td>
                                             <td>{d.rep_name}</td>
+                                            <td>
+                                                <RowDeleteAction
+                                                    label={d.deployment_id}
+                                                    deleteTitle={`Delete ${d.deployment_id}`}
+                                                    confirmTitle={`Confirm delete ${d.deployment_id}`}
+                                                    isConfirming={confirmDeleteId === d.id}
+                                                    isDeleting={deletingId === d.id}
+                                                    onRequestConfirm={() => setConfirmDeleteId(d.id)}
+                                                    onConfirm={() => handleDeleteDeployment(d)}
+                                                    onCancel={() => setConfirmDeleteId(null)}
+                                                />
+                                            </td>
                                         </tr>
                                     );
                                 })

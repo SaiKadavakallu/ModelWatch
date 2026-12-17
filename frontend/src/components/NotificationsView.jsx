@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { getNotificationLogs, previewNotification, sendDueNotifications, sendNotification } from "../services/api";
+import { capitalizeFirst } from "../utils/format";
 
 const THRESHOLDS = [90, 60, 30, 14, 7];
 const EMAIL_HEADINGS = new Set(["Models Going to Deprecate"]);
@@ -238,7 +239,7 @@ export default function NotificationsView() {
                                             style={{ cursor: "pointer" }}
                                         >
                                             <td>{row.representative}</td>
-                                            <td>{row.project}</td>
+                                            <td>{capitalizeFirst(row.project)}</td>
                                             <td>{row.items}</td>
                                             <td>
                                                 <span className={`pill ${row.status === "Email missing" ? "pill-red" : "pill-green"}`}>
@@ -305,7 +306,7 @@ export default function NotificationsView() {
                                 {logs.map((l) => (
                                     <tr key={l.id}>
                                         <td>{l.sent_at}</td>
-                                        <td>{l.project}</td>
+                                        <td>{capitalizeFirst(l.project)}</td>
                                         <td>{l.recipient_email}</td>
                                         <td>{l.subject}</td>
                                         <td>{l.delivery_mode}</td>

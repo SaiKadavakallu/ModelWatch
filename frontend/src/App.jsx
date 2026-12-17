@@ -281,18 +281,19 @@ const NAV_ITEMS = [
 
 export default function App() {
     const [session, setSession] = useState(loadStoredSession);
-    const [activeSection, setActiveSection] = useState("dashboard");
+    const [activeSection, setActiveSection] = useState("inventory");
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
     const handleLogin = (authData) => {
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authData));
         setSession(authData);
+        setActiveSection("inventory");
     };
 
     const handleLogout = () => {
         localStorage.removeItem(AUTH_STORAGE_KEY);
         setSession(null);
-        setActiveSection("dashboard");
+        setActiveSection("inventory");
     };
 
     if (!session) {

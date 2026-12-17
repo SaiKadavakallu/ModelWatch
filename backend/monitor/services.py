@@ -37,6 +37,14 @@ def normalize_model_id(value):
     return str(value).strip().casefold()
 
 
+def format_project_name(value):
+    """Ensure a project name starts with an uppercase letter while preserving existing casing."""
+    name = str(value or "").strip()
+    if not name:
+        return ""
+    return name[0].upper() + name[1:]
+
+
 def calculate_risk(shutdown_date):
     """Calculate lifecycle risk based on shutdown date."""
 
@@ -142,9 +150,8 @@ def read_excel_models(excel_file):
 
     df["model id"] = df["model id"].apply(normalize_model_id)
     df["project-name"] = df["project-name"].apply(
-        lambda value: str(value).strip() if pd.notna(value) else None
+        lambda value: format_project_name(value) if pd.notna(value) and str(value).strip() else None
     )
-    df["project-name"] = df["project-name"].replace("", None)
 
     df = df.dropna(subset=["model id"])
 
@@ -476,7 +483,7 @@ def ingest_inventory_excel(file_obj, match_deprecations_fn=None):
         if not any(cell is not None and str(cell).strip() != "" for cell in row):
             continue
         raw_projects = col(row, "project", "project_name", "project-name")
-        projects = [p.strip() for p in raw_projects.split(",") if p.strip()] or ["Unassigned"]
+        projects = [format_project_name(p) for p in raw_projects.split(",") if p.strip()] or ["Unassigned"]
         model_name = col(row, "model", "model_name", "model id", "model_id", "model-id")
         model_version = _clean_version(col(row, "version", "model_version", "version-name", "version name"))
         if not model_name:
@@ -976,7 +983,8 @@ def get_project_rep(deployments):
     rep_dep = next((d for d in deps_list if d.rep_email), None) or (deps_list[0] if deps_list else None)
     if not rep_dep:
         return "Project rep", ""
-    name = rep_dep.rep_name or f"{rep_dep.project_name} rep"
+    proj_label = format_project_name(rep_dep.project_name) or "Project"
+    name = rep_dep.rep_name or f"{proj_label} rep"
     email = rep_dep.rep_email or (name if "@" in name else "")
     if "@" in name and email == name:
         name = name.split("@")[0]
@@ -993,7 +1001,8 @@ def build_manual_notification_digest(
 ):
     """Build structured manual notification email content with model deprecations, countdowns, and successors."""
     today = date.today()
-    deployments = list(DeploymentInventory.objects.filter(project_name=project_name))
+    display_project = format_project_name(project_name) or project_name
+    deployments = list(DeploymentInventory.objects.filter(project_name__iexact=project_name))
     resolved_rep_name, rep_email = get_project_rep(deployments)
     if rep_name is None:
         rep_name = resolved_rep_name
@@ -1030,7 +1039,7 @@ def build_manual_notification_digest(
             )
 
     items_count = len(model_lines)
-    subject = f"Action needed: {items_count} item(s) in {project_name} affected"
+    subject = f"Action needed: {items_count} item(s) in {display_project} affected"
 
     models_section = (
         "\n".join(f"• {line}" for line in model_lines)
@@ -1045,7 +1054,7 @@ def build_manual_notification_digest(
 
     body = (
         f"Hi {rep_name},\n\n"
-        f"Here is the lifecycle update for project {project_name}:\n\n"
+        f"Here is the lifecycle update for project {display_project}:\n\n"
         "Models Going to Deprecate\n"
         "-------------------------\n"
         f"{models_section}\n\n"
@@ -1056,7 +1065,7 @@ def build_manual_notification_digest(
     html_body = (
         '<div style="font-family: Arial, Helvetica, sans-serif; font-size: 14px; line-height: 1.6; color: #1e293b;">'
         f"<p>Hi {html.escape(rep_name)},</p>"
-        f"<p>Here is the lifecycle update for project {html.escape(project_name)}:</p>"
+        f"<p>Here is the lifecycle update for project {html.escape(display_project)}:</p>"
         '<h3 style="margin: 18px 0 6px; font-size: 15px; font-weight: 700; color: #0f172a;">'
         "<strong>Models Going to Deprecate</strong></h3>"
         f'<ul style="margin: 0 0 14px; padding-left: 20px;">{models_html_items}</ul>'
@@ -1086,7 +1095,7 @@ def build_project_digest_items(
 ):
     """Build project reminder lines for retiring models and affected API changes."""
     today = date.today()
-    deployments = list(DeploymentInventory.objects.filter(project_name=project_name))
+    deployments = list(DeploymentInventory.objects.filter(project_name__iexact=project_name))
     changes = list(ApiParameterChange.objects.filter(severity__in=["Breaking", "Warning"]))
     matched_ids_by_change = {}
     if include_param_changes:

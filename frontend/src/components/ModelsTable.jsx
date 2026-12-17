@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { compareAzureModels } from "../services/api";
 import ModelComparisonDialog from "./ModelComparisonDialog";
+import { capitalizeFirst } from "../utils/format";
 
 export default function ModelsTable({ models = [] }) {
     const [selected, setSelected] = useState(null);
@@ -154,7 +155,7 @@ export default function ModelsTable({ models = [] }) {
                                         </td>
 
                                         <td>
-                                            {model.project_name || "—"}
+                                            {capitalizeFirst(model.project_name) || "—"}
                                         </td>
 
                                         <td>

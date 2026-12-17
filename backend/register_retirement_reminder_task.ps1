@@ -15,15 +15,14 @@ $action = New-ScheduledTaskAction `
     -Execute $pythonPath `
     -Argument "`"$managePath`" send_retirement_reminders" `
     -WorkingDirectory $backendPath
-$now = Get-Date
-$triggers = for ($hour = 0; $hour -lt 24; $hour++) {
-    $firstRun = $now.Date.AddHours($hour)
-    if ($firstRun -le $now) {
-        $firstRun = $firstRun.AddDays(1)
-    }
-    New-ScheduledTaskTrigger -Daily -At $firstRun
-}
+$triggers = New-ScheduledTaskTrigger `
+    -Once `
+    -At (Get-Date).AddMinutes(5) `
+    -RepetitionInterval (New-TimeSpan -Minutes 5) `
+    -RepetitionDuration (New-TimeSpan -Days 3650)
 $settings = New-ScheduledTaskSettingsSet `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 10)

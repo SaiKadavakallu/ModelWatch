@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react";
-import { compareAzureModels, getLifecycleModels } from "../services/api";
+import { compareAzureModels, deleteLifecycleModels, getLifecycleModels } from "../services/api";
 import ModelComparisonDialog from "./ModelComparisonDialog";
+import RowDeleteAction from "./RowDeleteAction";
+import { capitalizeFirst } from "../utils/format";
 
 const FILTERS = ["All", "Retiring", "Unsupported"];
 
 export default function LifecycleView() {
     const [filter, setFilter] = useState("All");
     const [models, setModels] = useState([]);
+    const [error, setError] = useState("");
+    const [confirmRowKey, setConfirmRowKey] = useState("");
+    const [deletingRowKey, setDeletingRowKey] = useState("");
     const [selected, setSelected] = useState(null);
     const [comparison, setComparison] = useState(null);
     const [comparisonError, setComparisonError] = useState("");
@@ -14,8 +19,35 @@ export default function LifecycleView() {
     const comparisonRequest = useRef(0);
 
     useEffect(() => {
-        getLifecycleModels(filter).then((d) => setModels(d.models || []));
+        setConfirmRowKey("");
+        setError("");
+        getLifecycleModels(filter)
+            .then((d) => setModels(d.models || []))
+            .catch((err) => setError(err.message || "Unable to load lifecycle models."));
     }, [filter]);
+
+    const getRowKey = (row, idx) =>
+        Array.isArray(row.deployment_ids) && row.deployment_ids.length > 0
+            ? row.deployment_ids.join(",")
+            : `${row.model}-${row.version}-${idx}`;
+
+    const handleDeleteRow = async (row, rowKey) => {
+        const ids = Array.isArray(row.deployment_ids) ? row.deployment_ids : [];
+        if (ids.length === 0) return;
+
+        setDeletingRowKey(rowKey);
+        setError("");
+        try {
+            await deleteLifecycleModels(ids);
+            const refreshed = await getLifecycleModels(filter);
+            setModels(refreshed.models || []);
+            setConfirmRowKey("");
+        } catch (err) {
+            setError(err.message || "Unable to delete the selected lifecycle row.");
+        } finally {
+            setDeletingRowKey("");
+        }
+    };
 
     const closeComparison = () => {
         comparisonRequest.current += 1;
@@ -94,6 +126,8 @@ export default function LifecycleView() {
                 ))}
             </div>
 
+            {error && <div className="global-error">{error}</div>}
+
             <div className="panel-card fill-panel">
                 <div className="scroll-area lifecycle-table-scroll">
                     <table className="clean-table sticky-table lifecycle-table">
@@ -102,63 +136,76 @@ export default function LifecycleView() {
                                 <th>Model</th>
                                 <th>Provider</th>
                                 <th>Version</th>
-                                <th>Deprecated</th>
                                 <th>Retires</th>
-                                <th>Deployments</th>
+                                <th>Projects</th>
                                 <th>Successor</th>
+                                <th>Action</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {models.map((m, i) => {
-                                const successors = parseSuccessors(m.successor);
-                                const hasSuccessor = successors.length > 0;
-                                return (
-                                    <tr key={i}>
-                                        <td>{m.model}</td>
-                                        <td>
-                                            {m.provider
-                                                ? `${m.provider.charAt(0).toUpperCase()}${m.provider.slice(1)}`
-                                                : "—"}
-                                        </td>
-                                        <td>{m.version}</td>
-                                        <td>{m.deprecated}</td>
-                                        <td>
-                                            <span className={`pill ${m.retires_in_days != null && m.retires_in_days <= 45 ? "pill-red" : "pill-amber"}`}>
-                                                {m.retires}{m.retires_in_days != null ? ` · ${m.retires_in_days} days` : ""}
-                                            </span>
-                                        </td>
-                                        <td>
-                                            <span
-                                                className="deployment-count"
-                                                title={`Projects: ${(m.projects || []).join(", ") || "No project names available"}`}
-                                                aria-label={`${m.deployments} deployments. Projects: ${(m.projects || []).join(", ") || "No project names available"}`}
-                                                tabIndex={0}
-                                            >
-                                                {m.deployments}
-                                            </span>
-                                        </td>
-                                        <td>
-                                            {hasSuccessor ? (
-                                                <div className="replacement-list">
-                                                    {successors.map((suc) => (
-                                                        <button
-                                                            key={suc}
-                                                            type="button"
-                                                            className="replacement-link"
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                handleCompare(m, suc);
-                                                            }}
-                                                        >
-                                                            {suc}
-                                                        </button>
-                                                    ))}
-                                                </div>
-                                            ) : "—"}
-                                        </td>
-                                    </tr>
-                                );
-                            })}
+                            {models.length === 0 ? (
+                                <tr>
+                                    <td colSpan={7} className="muted-subtitle">
+                                        No lifecycle models found.
+                                    </td>
+                                </tr>
+                            ) : (
+                                models.map((m, i) => {
+                                    const successors = parseSuccessors(m.successor);
+                                    const hasSuccessor = successors.length > 0;
+                                    const rowKey = getRowKey(m, i);
+                                    const isConfirming = confirmRowKey === rowKey;
+                                    const isDeleting = deletingRowKey === rowKey;
+                                    const deploySummary = `${m.deployments || 1} deployment${(m.deployments || 1) === 1 ? "" : "s"}`;
+                                    return (
+                                        <tr key={rowKey}>
+                                            <td>{m.model}</td>
+                                            <td>{capitalizeFirst(m.provider) || "—"}</td>
+                                            <td>{m.version}</td>
+                                            <td>
+                                                <span className={`pill ${m.retires_in_days != null && m.retires_in_days <= 45 ? "pill-red" : "pill-amber"}`}>
+                                                    {m.retires}{m.retires_in_days != null ? ` · ${m.retires_in_days} days` : ""}
+                                                </span>
+                                            </td>
+                                            <td title={deploySummary}>
+                                                {(m.projects || []).map(capitalizeFirst).filter(Boolean).join(", ") || "—"}
+                                            </td>
+                                            <td>
+                                                {hasSuccessor ? (
+                                                    <div className="replacement-list">
+                                                        {successors.map((suc) => (
+                                                            <button
+                                                                key={suc}
+                                                                type="button"
+                                                                className="replacement-link"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    handleCompare(m, suc);
+                                                                }}
+                                                            >
+                                                                {suc}
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                ) : "—"}
+                                            </td>
+                                            <td>
+                                                <RowDeleteAction
+                                                    label={m.model}
+                                                    deleteTitle={`Delete ${m.model} (${deploySummary})`}
+                                                    confirmTitle={`Confirm delete ${m.model} (${deploySummary})`}
+                                                    isConfirming={isConfirming}
+                                                    isDeleting={isDeleting}
+                                                    disabled={!m.deployment_ids || m.deployment_ids.length === 0}
+                                                    onRequestConfirm={() => setConfirmRowKey(rowKey)}
+                                                    onConfirm={() => handleDeleteRow(m, rowKey)}
+                                                    onCancel={() => setConfirmRowKey("")}
+                                                />
+                                            </td>
+                                        </tr>
+                                    );
+                                })
+                            )}
                         </tbody>
                     </table>
                 </div>

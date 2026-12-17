@@ -11,7 +11,7 @@ from django.test import TestCase
 from openpyxl import Workbook
 from rest_framework.test import APIClient
 
-from .models import ApiParameterChange, DeploymentInventory, RetirementReminder
+from .models import ApiParameterChange, DeploymentInventory, NotificationLog, RetirementReminder
 
 from .openrouter import (
     ModelConfirmationError,
@@ -1054,6 +1054,28 @@ class InventoryUploadAndMatchingTests(TestCase):
         # Compact YYYYMMDD Anthropic match from YYYY-MM-DD
         self.assertEqual(match("claude-opus-4-5", "2025-11-01", "Anthropic")["retirement_date"], date(2027, 1, 22))
 
+    def test_inventory_delete_removes_single_deployment(self):
+        target = DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="ait-del-target",
+            model_name="gpt-4o",
+        )
+        keeper = DeploymentInventory.objects.create(
+            project_name="CFC",
+            deployment_id="cfc-keep",
+            model_name="gpt-4o-mini",
+        )
+
+        client = APIClient()
+        del_res = client.delete(f"/api/v1/inventory/{target.id}/")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.data["deleted_count"], 1)
+        self.assertFalse(DeploymentInventory.objects.filter(id=target.id).exists())
+        self.assertTrue(DeploymentInventory.objects.filter(id=keeper.id).exists())
+
+        missing_res = client.delete(f"/api/v1/inventory/{target.id}/")
+        self.assertEqual(missing_res.status_code, 404)
+
 
 class ApiParameterChangesInventoryMatchTests(TestCase):
     def setUp(self):
@@ -1688,6 +1710,11 @@ class DashboardSummaryTests(TestCase):
         self.assertEqual(anth_res.data["kpis"]["unsupported_deployments"], 1)
         self.assertEqual(anth_res.data["kpis"]["projects_affected"], 1)
 
+        self.assertEqual(
+            default_res.data["filter_options"]["lifecycle_statuses"],
+            ["Retiring", "Unsupported"],
+        )
+
         # 4. Lifecycle status filter
         unsup_res = client.get("/api/v1/dashboard/summary/?lifecycle_status=Unsupported")
         self.assertEqual(unsup_res.status_code, 200)
@@ -1695,9 +1722,7 @@ class DashboardSummaryTests(TestCase):
         self.assertEqual([r["model"] for r in unsup_res.data["upcoming_retirements"]], ["claude-opus-4-5"])
 
         dep_res = client.get("/api/v1/dashboard/summary/?lifecycle_status=Deprecated")
-        self.assertEqual(dep_res.status_code, 200)
-        self.assertEqual(dep_res.data["kpis"]["total_deployments"], 0)
-        self.assertEqual(dep_res.data["kpis"]["projects_affected"], 0)
+        self.assertEqual(dep_res.status_code, 400)
 
         # 5. Retirement windows (already_retired, next_30, next_60, next_90, more_than_90)
         self.assertEqual(
@@ -1747,6 +1772,123 @@ class DashboardSummaryTests(TestCase):
             400,
         )
 
+    def test_dashboard_automatic_emails_sent_excludes_manual_emails(self):
+        today = date.today()
+        dep_auto_sent = DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="dep-auto-sent",
+            model_name="gpt-4o",
+            retirement_date=today + timedelta(days=15),
+            rep_email="ait@example.com",
+        )
+        dep_manual_only = DeploymentInventory.objects.create(
+            project_name="CFC",
+            deployment_id="dep-manual-only",
+            model_name="gpt-4o-mini",
+            retirement_date=today + timedelta(days=30),
+            rep_email="cfc@example.com",
+        )
+        dep_failed_auto = DeploymentInventory.objects.create(
+            project_name="Lab",
+            deployment_id="dep-failed-auto",
+            model_name="gpt-4.1",
+            retirement_date=today + timedelta(days=45),
+            rep_email="lab@example.com",
+        )
+
+        # Automatic reminder sent for AIT only
+        RetirementReminder.objects.create(
+            deployment=dep_auto_sent,
+            retirement_date=dep_auto_sent.retirement_date,
+            recipient_email="ait@example.com",
+            status=RetirementReminder.Status.SENT,
+        )
+        # Failed automatic attempt for Lab should not count as sent
+        RetirementReminder.objects.create(
+            deployment=dep_failed_auto,
+            retirement_date=dep_failed_auto.retirement_date,
+            recipient_email="lab@example.com",
+            status=RetirementReminder.Status.FAILED,
+        )
+        # Manual email logged in NotificationLog for CFC should NOT count as automatic sent
+        NotificationLog.objects.create(
+            project_name="CFC",
+            recipient_name="CFC Rep",
+            recipient_email="cfc@example.com",
+            subject="Manual update",
+            body="Manual notification",
+            delivery_mode="Graph",
+            status="Sent",
+        )
+
+        client = APIClient()
+        res = client.get("/api/v1/dashboard/summary/")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data["kpis"]["automatic_emails_sent"], 1)
+        by_dep = {row["deployment_id"]: row for row in res.data["upcoming_retirements"]}
+        self.assertTrue(by_dep["dep-auto-sent"]["email_sent"])
+        self.assertFalse(by_dep["dep-manual-only"]["email_sent"])
+        self.assertFalse(by_dep["dep-failed-auto"]["email_sent"])
+
+        # Filtered to CFC -> automatic_emails_sent is 0
+        cfc_res = client.get("/api/v1/dashboard/summary/?project=CFC")
+        self.assertEqual(cfc_res.status_code, 200)
+        self.assertEqual(cfc_res.data["kpis"]["automatic_emails_sent"], 0)
+
+    def test_project_names_start_with_capital_letter_across_endpoints(self):
+        today = date.today()
+        DeploymentInventory.objects.create(
+            project_name="project1",
+            deployment_id="dep-p1",
+            model_name="gpt-4o",
+            retirement_date=today + timedelta(days=20),
+            rep_email="owner@example.com",
+        )
+        DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="dep-ait",
+            model_name="gpt-4o",
+            retirement_date=today + timedelta(days=20),
+        )
+
+        client = APIClient()
+        dash = client.get("/api/v1/dashboard/summary/").data
+        self.assertEqual(dash["filter_options"]["projects"], ["AIT", "Project1"])
+        self.assertEqual(
+            {row["project"] for row in dash["upcoming_retirements"]},
+            {"AIT", "Project1"},
+        )
+
+        inv = client.get("/api/v1/inventory/").data
+        self.assertEqual({row["project"] for row in inv["deployments"]}, {"AIT", "Project1"})
+
+        life = client.get("/api/v1/lifecycle/").data
+        self.assertEqual(life["models"][0]["projects"], ["AIT", "Project1"])
+
+        notif = client.get("/api/v1/notifications/log/").data
+        self.assertEqual({row["project"] for row in notif["next_digest"]}, {"AIT", "Project1"})
+
+    def test_dashboard_deduplicates_provider_case_variants(self):
+        DeploymentInventory.objects.create(
+            project_name="AIT",
+            deployment_id="dep-azure-upper",
+            model_name="gpt-4o",
+            azure_service="Azure",
+        )
+        DeploymentInventory.objects.create(
+            project_name="CFC",
+            deployment_id="dep-azure-lower",
+            model_name="gpt-4o-mini",
+            azure_service="azure",
+        )
+
+        client = APIClient()
+        dash = client.get("/api/v1/dashboard/summary/").data
+        self.assertEqual(dash["filter_options"]["providers"], ["Azure"])
+
+        filtered = client.get("/api/v1/dashboard/summary/?provider=Azure").data
+        self.assertEqual(filtered["kpis"]["total_deployments"], 2)
+
 
 class LifecycleStatusTests(TestCase):
     def test_lifecycle_includes_unique_projects_for_each_model_group(self):
@@ -1793,6 +1935,42 @@ class LifecycleStatusTests(TestCase):
         self.assertEqual([row["model"] for row in retiring.data["models"]], ["model-far"])
         self.assertEqual([row["model"] for row in unsupported.data["models"]], ["model-past"])
         self.assertEqual(deprecated.data["models"], [])
+
+    def test_lifecycle_delete_removes_grouped_deployments(self):
+        d1 = DeploymentInventory.objects.create(
+            project_name="Project Alpha",
+            deployment_id="dep-del-1",
+            model_name="model-remove",
+        )
+        d2 = DeploymentInventory.objects.create(
+            project_name="Project Beta",
+            deployment_id="dep-del-2",
+            model_name="model-remove",
+        )
+        keep = DeploymentInventory.objects.create(
+            project_name="Project Gamma",
+            deployment_id="dep-keep-1",
+            model_name="model-keep",
+        )
+
+        client = APIClient()
+        list_res = client.get("/api/v1/lifecycle/")
+        self.assertEqual(list_res.status_code, 200)
+        by_model = {row["model"]: row for row in list_res.data["models"]}
+        self.assertEqual(sorted(by_model["model-remove"]["deployment_ids"]), sorted([d1.id, d2.id]))
+
+        bad_res = client.post("/api/v1/lifecycle/delete/", {"deployment_ids": []}, format="json")
+        self.assertEqual(bad_res.status_code, 400)
+
+        del_res = client.post(
+            "/api/v1/lifecycle/delete/",
+            {"deployment_ids": by_model["model-remove"]["deployment_ids"]},
+            format="json",
+        )
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.data["deleted_count"], 2)
+        self.assertFalse(DeploymentInventory.objects.filter(id__in=[d1.id, d2.id]).exists())
+        self.assertTrue(DeploymentInventory.objects.filter(id=keep.id).exists())
 
 
 class ParameterGuidanceTests(TestCase):
@@ -2022,13 +2200,14 @@ class AutomaticRetirementReminderTests(TestCase):
         "monitor.management.commands.send_retirement_reminders.send_email_notification",
         return_value=("Graph", "Sent"),
     )
-    def test_automatic_email_includes_project_retirement_and_parameter_change_details(self, mock_send):
+    def test_automatic_email_uses_manual_models_heading_format_without_parameter_changes(self, mock_send):
         today = date.today()
+        retirement_date = today + timedelta(days=31)
         DeploymentInventory.objects.create(
             project_name="Project Alpha",
             deployment_id="ait-gpt-4o-default",
             model_name="gpt-4o",
-            retirement_date=today + timedelta(days=31),
+            retirement_date=retirement_date,
             successor_model="gpt-5.1",
             rep_email="owner@example.com",
         )
@@ -2063,15 +2242,6 @@ class AutomaticRetirementReminderTests(TestCase):
             affected_models=["gpt-4o-mini"],
         )
         ApiParameterChange.objects.create(
-            parameter_name="max_tokens",
-            change_type="deprecated",
-            severity="Info",
-            summary="This informational change should not appear",
-            previous_version="2024-06-01",
-            latest_version="2024-10-21",
-            affected_models=["gpt-4o"],
-        )
-        ApiParameterChange.objects.create(
             parameter_name="reasoning_effort",
             change_type="added",
             severity="Warning",
@@ -2083,18 +2253,17 @@ class AutomaticRetirementReminderTests(TestCase):
 
         call_command("send_retirement_reminders")
 
+        subject = mock_send.call_args.args[1]
         body = mock_send.call_args.args[2]
+        html_body = mock_send.call_args.kwargs["html_body"]
+        self.assertEqual(subject, "Action needed: 1 item(s) in Project Alpha affected")
+        self.assertIn("Models Going to Deprecate", body)
+        self.assertIn("<strong>Models Going to Deprecate</strong>", html_body)
         self.assertIn(
-            "• ait-gpt-4o-default: gpt-4o  retires in 31 days. Successor: gpt-5.1.",
+            f"• gpt-4o [Deployment: ait-gpt-4o-default] — Countdown: 31 days remaining (retires {retirement_date.isoformat()}) | Successor: gpt-5.1",
             body,
         )
-        self.assertIn(
-            "• ait-gpt-4o-default: max_tokens — max_tokens marked deprecated.",
-            body,
-        )
-        self.assertIn(
-            "• ait-gpt-4o-mini-default: data_sources — data_sources removed from Chat Completions.",
-            body,
-        )
-        self.assertNotIn("informational change", body)
+        self.assertNotIn("Project lifecycle details", body)
+        self.assertNotIn("max_tokens", body)
+        self.assertNotIn("data_sources", body)
         self.assertNotIn("Other project change", body)

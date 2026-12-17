@@ -4,7 +4,7 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 
 from monitor.models import DeploymentInventory, NotificationLog, RetirementReminder
-from monitor.services import build_project_digest_items, send_email_notification
+from monitor.services import build_manual_notification_digest, format_project_name, send_email_notification
 
 
 class Command(BaseCommand):
@@ -42,29 +42,15 @@ class Command(BaseCommand):
                 skipped_count += 1
                 continue
 
-            rep_name = deployment.rep_name or "Model owner"
-            version_text = (
-                f" version {deployment.model_version}"
-                if deployment.model_version
-                else ""
-            )
-            subject = f"Model retirement in {days_remaining} days: {deployment.model_name}"
-            _, digest_items = build_project_digest_items(
+            digest = build_manual_notification_digest(
                 deployment.project_name,
+                rep_name=deployment.rep_name or None,
                 days_window=60,
             )
-            digest = "\n".join(f"• {item}" for item in digest_items)
-            body = (
-                f"Hi {rep_name},\n\n"
-                f"This is an automatic reminder that {deployment.model_name}{version_text} "
-                f"for project {deployment.project_name} is scheduled to retire on {retirement_date.isoformat()} "
-                f"({days_remaining} days remaining).\n"
-                f"Successor model: {deployment.successor_model or 'Not specified'}.\n\n"
-                "Project lifecycle details:\n"
-                f"{digest or '• No other retirement or API parameter changes were found.'}\n\n"
-                "Please plan the migration before the retirement date.\n\n"
-                "Regards,\nModel Lifecycle Monitor"
-            )
+            rep_name = digest["rep_name"]
+            subject = digest["subject"]
+            body = digest["body"]
+            html_body = digest["html_body"]
 
             reminder.recipient_email = deployment.rep_email
             reminder.last_attempt_at = timezone.now()
@@ -74,7 +60,7 @@ class Command(BaseCommand):
                 reminder.last_error = "Deployment representative email is missing."
                 reminder.save()
                 NotificationLog.objects.create(
-                    project_name=deployment.project_name,
+                    project_name=format_project_name(deployment.project_name),
                     recipient_name=rep_name,
                     recipient_email="",
                     subject=subject,
@@ -95,13 +81,14 @@ class Command(BaseCommand):
                     deployment.rep_email,
                     subject,
                     body,
+                    html_body=html_body,
                 )
             except Exception as exc:
                 reminder.status = RetirementReminder.Status.FAILED
                 reminder.last_error = str(exc)
                 reminder.save()
                 NotificationLog.objects.create(
-                    project_name=deployment.project_name,
+                    project_name=format_project_name(deployment.project_name),
                     recipient_name=rep_name,
                     recipient_email=deployment.rep_email,
                     subject=subject,
@@ -119,7 +106,7 @@ class Command(BaseCommand):
             reminder.sent_at = timezone.now()
             reminder.save()
             NotificationLog.objects.create(
-                project_name=deployment.project_name,
+                project_name=format_project_name(deployment.project_name),
                 recipient_name=rep_name,
                 recipient_email=deployment.rep_email,
                 subject=subject,

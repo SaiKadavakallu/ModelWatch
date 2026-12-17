@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getDashboardSummary } from "../services/api";
+import { capitalizeFirst } from "../utils/format";
 
 const DEFAULT_FILTERS = {
     project: "all",
@@ -16,11 +17,6 @@ const RETIREMENT_WINDOW_LABELS = {
     more_than_90: "More Than 90 Days",
 };
 
-function formatProviderLabel(provider) {
-    if (!provider) return "";
-    return provider.charAt(0).toUpperCase() + provider.slice(1);
-}
-
 function readInitialFiltersFromUrl() {
     if (typeof window === "undefined") return DEFAULT_FILTERS;
     const params = new URLSearchParams(window.location.search);
@@ -29,7 +25,7 @@ function readInitialFiltersFromUrl() {
     return {
         project: (params.get("project") || "all").trim() || "all",
         provider: (params.get("provider") || "all").trim() || "all",
-        lifecycleStatus: ["Retiring", "Deprecated", "Unsupported"].includes(rawStatus)
+        lifecycleStatus: ["Retiring", "Unsupported"].includes(rawStatus)
             ? rawStatus
             : "all",
         retirementWindow: RETIREMENT_WINDOW_LABELS[rawWindow] ? rawWindow : "all",
@@ -106,8 +102,20 @@ export default function DashboardView({ onNavigate }) {
 
     const { kpis, upcoming_retirements, filter_options, last_sync } = data;
     const projects = filter_options?.projects || [];
-    const providers = filter_options?.providers || [];
-    const lifecycleStatuses = filter_options?.lifecycle_statuses || ["Retiring", "Deprecated", "Unsupported"];
+    const providers = [];
+    const seenProviderKeys = new Set();
+    for (const rawProv of filter_options?.providers || []) {
+        const trimmed = (rawProv || "").trim();
+        const key = trimmed.toLowerCase();
+        if (!trimmed || seenProviderKeys.has(key)) continue;
+        seenProviderKeys.add(key);
+        providers.push(trimmed);
+    }
+    const selectedProvider =
+        filters.provider === "all"
+            ? "all"
+            : providers.find((p) => p.toLowerCase() === filters.provider.toLowerCase()) || filters.provider;
+    const lifecycleStatuses = filter_options?.lifecycle_statuses || ["Retiring", "Unsupported"];
     const retirementWindows = filter_options?.retirement_windows || [
         { value: "already_retired", label: "Already Retired" },
         { value: "next_30", label: "Next 30 Days" },
@@ -117,8 +125,8 @@ export default function DashboardView({ onNavigate }) {
     ];
 
     const activeFilterChips = [
-        filters.project !== "all" && { key: "project", label: `Project: ${filters.project}` },
-        filters.provider !== "all" && { key: "provider", label: `Provider: ${formatProviderLabel(filters.provider)}` },
+        filters.project !== "all" && { key: "project", label: `Project: ${capitalizeFirst(filters.project)}` },
+        filters.provider !== "all" && { key: "provider", label: `Provider: ${capitalizeFirst(filters.provider)}` },
         filters.lifecycleStatus !== "all" && { key: "lifecycleStatus", label: `Lifecycle: ${filters.lifecycleStatus}` },
         filters.retirementWindow !== "all" && {
             key: "retirementWindow",
@@ -156,7 +164,7 @@ export default function DashboardView({ onNavigate }) {
                         >
                             <option value="all">All Projects</option>
                             {projects.map((p) => (
-                                <option key={p} value={p}>{p}</option>
+                                <option key={p} value={p}>{capitalizeFirst(p)}</option>
                             ))}
                         </select>
                     </label>
@@ -166,12 +174,12 @@ export default function DashboardView({ onNavigate }) {
                         <select
                             className="days-select filter-select"
                             aria-label="Filter by provider"
-                            value={filters.provider}
+                            value={selectedProvider}
                             onChange={(e) => updateFilter("provider", e.target.value)}
                         >
                             <option value="all">All Providers</option>
                             {providers.map((prov) => (
-                                <option key={prov} value={prov}>{formatProviderLabel(prov)}</option>
+                                <option key={prov} value={prov}>{capitalizeFirst(prov)}</option>
                             ))}
                         </select>
                     </label>
@@ -262,14 +270,14 @@ export default function DashboardView({ onNavigate }) {
                     <span className="pill pill-red">Past retirement</span>
                 </div>
                 <div className="kpi-card">
-                    <span className="kpi-label">Emails queued</span>
-                    <strong className="kpi-value">{kpis.emails_queued}</strong>
-                    <span className="pill pill-green">Ready to notify</span>
+                    <span className="kpi-label">Emails sent</span>
+                    <strong className="kpi-value">{kpis.automatic_emails_sent ?? 0}</strong>
+                    <span className="pill pill-green">Automatic reminders</span>
                 </div>
             </div>
 
             <section className="panel-card fill-panel dashboard-upcoming-panel">
-                <h3>Upcoming retirements</h3>
+                <h3>Deployments</h3>
                 <div className="scroll-area">
                     <table className="clean-table sticky-table">
                         <thead>
@@ -277,17 +285,19 @@ export default function DashboardView({ onNavigate }) {
                                 <th>Model</th>
                                 <th>Version</th>
                                 <th>Project</th>
+                                <th>Provider</th>
                                 <th>Retires in</th>
                                 <th>Successor</th>
+                                <th>Email status</th>
                             </tr>
                         </thead>
                         <tbody>
                             {upcoming_retirements.length === 0 ? (
                                 <tr>
-                                    <td colSpan={5} className="muted-subtitle">
+                                    <td colSpan={7} className="muted-subtitle">
                                         {hasActiveFilters
                                             ? "No deployments match the selected dashboard filters."
-                                            : "No upcoming retirements found."}
+                                            : "No Deployments found."}
                                     </td>
                                 </tr>
                             ) : (
@@ -295,13 +305,19 @@ export default function DashboardView({ onNavigate }) {
                                     <tr key={idx}>
                                         <td>{row.model}</td>
                                         <td>{row.version}</td>
-                                        <td>{row.project}</td>
+                                        <td>{capitalizeFirst(row.project)}</td>
+                                        <td>{capitalizeFirst(row.provider) || "—"}</td>
                                         <td>
                                             <span className={`pill ${row.retires_in_days <= 45 ? "pill-red" : row.retires_in_days <= 90 ? "pill-amber" : "pill-green"}`}>
                                                 {row.retires_in_days} days
                                             </span>
                                         </td>
                                         <td>{row.successor}</td>
+                                        <td>
+                                            <span className={`pill ${row.email_sent ? "pill-green" : "pill-neutral"}`}>
+                                                {row.email_sent ? "Sent" : "Not sent"}
+                                            </span>
+                                        </td>
                                     </tr>
                                 ))
                             )}

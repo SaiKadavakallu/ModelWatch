@@ -11,17 +11,19 @@ from django.core.exceptions import ValidationError
 from django.core.signing import TimestampSigner
 from django.core.validators import validate_email
 from django.db.models import Count, Q
+from django.db.models.functions import Lower
 from .openrouter import ModelComparisonError, compare_models_catalog
 from .services import process_excel_file
 from rest_framework.response import Response
 from rest_framework import status as http_status
 
 
-from .models import DeploymentInventory, ApiParameterChange, NotificationLog
+from .models import DeploymentInventory, ApiParameterChange, NotificationLog, RetirementReminder
 from .services import (
     build_manual_notification_digest,
     build_project_digest_items,
     build_deprecation_matcher,
+    format_project_name,
     get_dynamic_parameter_guide,
     get_project_rep,
     ingest_inventory_excel,
@@ -164,7 +166,6 @@ def _parse_non_negative_int(value, default=None):
 
 VALID_LIFECYCLE_FILTERS = {
     "retiring": "Retiring",
-    "deprecated": "Deprecated",
     "unsupported": "Unsupported",
 }
 
@@ -189,8 +190,6 @@ def _lifecycle_status_q(status_label, today):
             Q(retirement_date__isnull=False, retirement_date__gte=today)
             | Q(retirement_date__isnull=True, deprecated_date__isnull=False, deprecated_date__gte=today)
         )
-    if status_label == "Deprecated":
-        return Q(pk__in=[])
     return Q(retirement_date__isnull=True, deprecated_date__isnull=True)
 
 
@@ -247,7 +246,7 @@ def dashboard_summary(request):
                 {
                     "error": (
                         f"Invalid lifecycle_status '{raw_lifecycle}'. "
-                        "Expected one of: All, Retiring, Deprecated, Unsupported."
+                        "Expected one of: All, Retiring, Unsupported."
                     )
                 },
                 status=http_status.HTTP_400_BAD_REQUEST,
@@ -310,8 +309,19 @@ def dashboard_summary(request):
     projects_affected = (
         effective_qs.filter(attention_q)
         .exclude(project_name="")
-        .aggregate(total=Count("project_name", distinct=True))["total"]
+        .aggregate(total=Count(Lower("project_name"), distinct=True))["total"]
         or 0
+    )
+    sent_reminder_pairs = set(
+        RetirementReminder.objects.filter(
+            deployment__in=effective_qs,
+            status=RetirementReminder.Status.SENT,
+        ).values_list("deployment_id", "retirement_date")
+    )
+    automatic_emails_sent = sum(
+        1
+        for d in deployments_list
+        if d.retirement_date and (d.id, d.retirement_date) in sent_reminder_pairs
     )
     breaking_changes = ApiParameterChange.objects.filter(severity="Breaking")
 
@@ -327,11 +337,12 @@ def dashboard_summary(request):
             "deployment_id": d.deployment_id,
             "model": d.model_name,
             "version": d.model_version,
-            "project": d.project_name,
+            "project": format_project_name(d.project_name),
             "provider": d.azure_service,
             "retirement_date": d.retirement_date.isoformat() if d.retirement_date else None,
             "retires_in_days": (d.retirement_date - today).days,
             "successor": d.successor_model,
+            "email_sent": (d.id, d.retirement_date) in sent_reminder_pairs,
         }
         for d in upcoming_qs.order_by("retirement_date")
     ]
@@ -345,19 +356,28 @@ def dashboard_summary(request):
             "parameter": c.parameter_name,
             "summary": c.summary,
             "affected_models": matched_models,
-            "affected_projects": sorted({d.project_name for d in matching}),
+            "affected_projects": sorted({format_project_name(d.project_name) for d in matching if d.project_name}),
             "affected_deployments": len(matching),
         })
 
     distinct_meta = DeploymentInventory.objects.values_list("project_name", "azure_service").distinct()
     available_projects = sorted(
-        {p.strip() for p, _ in distinct_meta if p and p.strip()},
+        {format_project_name(p) for p, _ in distinct_meta if p and p.strip()},
         key=str.casefold,
     )
-    available_providers = sorted(
-        {prov.strip() for _, prov in distinct_meta if prov and prov.strip()},
-        key=str.casefold,
-    )
+    providers_by_key = {}
+    for _, prov in distinct_meta:
+        cleaned = (prov or "").strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        existing = providers_by_key.get(key)
+        # Merge case variants (e.g. "azure" and "Azure") so the filter dropdown has no duplicates.
+        if existing is None or (not existing[0].isupper() and cleaned[0].isupper()) or (
+            existing[0].isupper() == cleaned[0].isupper() and cleaned < existing
+        ):
+            providers_by_key[key] = cleaned
+    available_providers = sorted(providers_by_key.values(), key=str.casefold)
 
     return Response({
         "kpis": {
@@ -371,10 +391,11 @@ def dashboard_summary(request):
             "unique_model_versions": unique_model_versions,
             "projects_affected": projects_affected,
             "breaking_api_changes": breaking_changes.count(),
+            "automatic_emails_sent": automatic_emails_sent,
             "emails_queued": sum(1 for d in deprecated_in_use_rows if (d.rep_email or "").strip()),
         },
         "filters": {
-            "project": project_filter or "all",
+            "project": format_project_name(project_filter) if project_filter else "all",
             "provider": provider_filter or "all",
             "lifecycle_status": lifecycle_filter or "all",
             "retirement_window": window_filter or "all",
@@ -382,7 +403,7 @@ def dashboard_summary(request):
         "filter_options": {
             "projects": available_projects,
             "providers": available_providers,
-            "lifecycle_statuses": ["Retiring", "Deprecated", "Unsupported"],
+            "lifecycle_statuses": list(VALID_LIFECYCLE_FILTERS.values()),
             "retirement_windows": [
                 {"value": key, "label": label}
                 for key, label in VALID_RETIREMENT_WINDOWS.items()
@@ -428,7 +449,7 @@ def inventory_list(request):
             "deployment_id": d.deployment_id,
             "model": d.model_name,
             "version": d.model_version,
-            "project": d.project_name,
+            "project": format_project_name(d.project_name),
             "provider": d.azure_service,
             "azure_service": d.azure_service,
             "region": d.region,
@@ -454,26 +475,23 @@ def lifecycle_list(request):
         "successor_model",
         "lifecycle_status",
     )
-    grouped_by_project = (
-        qs.values(*group_fields, "project_name")
-        .annotate(deployments_count=Count("id"))
-        .order_by("retirement_date")
-    )
     grouped_rows = {}
-    for group in grouped_by_project:
-        key = tuple(group[field] for field in group_fields)
+    for row in qs.values("id", *group_fields, "project_name").order_by("retirement_date", "id"):
+        key = tuple(row[field] for field in group_fields)
         grouped_row = grouped_rows.get(key)
         if grouped_row is None:
             grouped_row = {
-                field: group[field]
+                field: row[field]
                 for field in group_fields
             }
             grouped_row["deployments_count"] = 0
+            grouped_row["deployment_ids"] = []
             grouped_row["projects"] = set()
             grouped_rows[key] = grouped_row
-        grouped_row["deployments_count"] += group["deployments_count"]
-        if group["project_name"]:
-            grouped_row["projects"].add(group["project_name"])
+        grouped_row["deployments_count"] += 1
+        grouped_row["deployment_ids"].append(row["id"])
+        if row["project_name"]:
+            grouped_row["projects"].add(format_project_name(row["project_name"]))
 
     rows = []
     for g in grouped_rows.values():
@@ -490,11 +508,50 @@ def lifecycle_list(request):
             "retires": ret.isoformat() if ret else "—",
             "retires_in_days": (ret - today).days if ret else None,
             "deployments": g["deployments_count"],
+            "deployment_ids": g["deployment_ids"],
             "projects": sorted(g["projects"]),
             "successor": g["successor_model"] or "—",
             "status": computed_status,
         })
     return Response({"models": rows})
+
+
+def _delete_deployments_by_ids(deployment_ids):
+    """Delete DeploymentInventory rows by IDs and return a Response with the deleted count."""
+    _, deleted_by_model = DeploymentInventory.objects.filter(id__in=deployment_ids).delete()
+    deleted_count = deleted_by_model.get(DeploymentInventory._meta.label, 0)
+    if deleted_count == 0:
+        return Response(
+            {"error": "No matching deployments found."},
+            status=http_status.HTTP_404_NOT_FOUND,
+        )
+    return Response({"deleted_count": deleted_count})
+
+
+@api_view(["DELETE", "POST"])
+def inventory_delete(request, pk):
+    return _delete_deployments_by_ids([pk])
+
+
+@api_view(["POST", "DELETE"])
+def lifecycle_delete(request):
+    raw_ids = request.data.get("deployment_ids") if isinstance(request.data, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return Response(
+            {"error": "Provide a non-empty list of deployment_ids to delete."},
+            status=http_status.HTTP_400_BAD_REQUEST,
+        )
+
+    deployment_ids = []
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            return Response(
+                {"error": "deployment_ids must contain positive integers."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        deployment_ids.append(item)
+
+    return _delete_deployments_by_ids(deployment_ids)
 
 
 @api_view(["POST"])
@@ -521,7 +578,7 @@ def param_changes_list(request):
             "change": c.summary,
             "severity": c.severity,
             "affected_models": matched_models,
-            "affected_projects": sorted({d.project_name for d in matching}),
+            "affected_projects": sorted({format_project_name(d.project_name) for d in matching if d.project_name}),
             "affected_deployments": len(matching),
             "previous_version": c.previous_version,
             "latest_version": c.latest_version,
@@ -584,7 +641,7 @@ def deployment_parameters(request, pk):
         "deployment_id": dep.deployment_id,
         "model": dep.model_name,
         "version": dep.model_version,
-        "project": dep.project_name,
+        "project": format_project_name(dep.project_name),
         "use_case": use_case,
         "parameters": rows,
     })
@@ -616,6 +673,7 @@ def notifications_preview(request):
     if not project_name:
         first = DeploymentInventory.objects.first()
         project_name = first.project_name if first else "Project Alpha"
+    project_name = format_project_name(project_name)
 
     days_window = int(request.data.get("days_window", 60))
     include_retiring = bool(request.data.get("include_retiring", True))
@@ -644,7 +702,7 @@ def notifications_preview(request):
 
 @api_view(["POST"])
 def notifications_send(request):
-    project_name = request.data.get("project", "Unassigned")
+    project_name = format_project_name(request.data.get("project", "Unassigned")) or "Unassigned"
     to_email = request.data.get("to_email", "").strip()
     to_name = request.data.get("to_name", "")
     subject = request.data.get("subject", "Model Lifecycle Notification")
@@ -692,7 +750,14 @@ def notifications_send_due(request):
     include_deprecated = bool(request.data.get("include_deprecated", True))
     include_param_changes = bool(request.data.get("include_param_changes", True))
 
-    projects = sorted(set(DeploymentInventory.objects.values_list("project_name", flat=True)))
+    projects = sorted(
+        {
+            format_project_name(p)
+            for p in DeploymentInventory.objects.values_list("project_name", flat=True)
+            if p and p.strip()
+        },
+        key=str.casefold,
+    )
     results = []
     sent_count = 0
     skipped_count = 0
@@ -760,8 +825,19 @@ def notifications_send_due(request):
 @api_view(["GET"])
 def notifications_log(request):
     days_window = int(request.GET.get("days_window", 60))
-    projects = sorted(set(DeploymentInventory.objects.values_list("project_name", flat=True)))
-    sent_projects = set(NotificationLog.objects.filter(status="Sent").values_list("project_name", flat=True))
+    projects = sorted(
+        {
+            format_project_name(p)
+            for p in DeploymentInventory.objects.values_list("project_name", flat=True)
+            if p and p.strip()
+        },
+        key=str.casefold,
+    )
+    sent_projects = {
+        format_project_name(p).casefold()
+        for p in NotificationLog.objects.filter(status="Sent").values_list("project_name", flat=True)
+        if p and p.strip()
+    }
     next_digest = []
     for proj in projects:
         digest = build_manual_notification_digest(proj, days_window=days_window)
@@ -770,7 +846,7 @@ def notifications_log(request):
 
         rep_name = digest["rep_name"]
         rep_email = digest["rep_email"]
-        if proj in sent_projects:
+        if proj.casefold() in sent_projects:
             digest_status = "Sent"
         elif rep_email:
             digest_status = "Ready"
@@ -787,7 +863,7 @@ def notifications_log(request):
     logs = [
         {
             "id": l.id,
-            "project": l.project_name,
+            "project": format_project_name(l.project_name),
             "recipient_email": l.recipient_email,
             "subject": l.subject,
             "delivery_mode": l.delivery_mode,
